@@ -84,6 +84,7 @@ jobs:
 
   publish-release:
     needs: [verify, android, ios]
+    if: ${{ !cancelled() && needs.verify.result == 'success' && needs.android.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository for changelog generation
@@ -99,6 +100,7 @@ jobs:
           path: release-assets/android
 
       - name: Download iOS artifacts
+        if: needs.ios.result == 'success'
         uses: actions/download-artifact@v4
         with:
           name: nova-ios-${{ needs.verify.outputs.version }}
@@ -126,10 +128,12 @@ jobs:
             echo "- **Commit**: \`$(git rev-parse HEAD)\`"
             echo "- **Android (Signed Release APK)**: \`${{ needs.android.outputs.release_apk_name }}\` (FLAG_SECURE enabled)"
             echo "- **Android (Debug APK)**: \`${{ needs.android.outputs.debug_apk_name }}\`"
-            if [ "${{ needs.ios.outputs.ipa_built }}" = "true" ] && [ -s "release-assets/ios/${{ needs.ios.outputs.ipa_name }}" ]; then
+            if [ "${{ needs.ios.result }}" = "success" ] && [ "${{ needs.ios.outputs.ipa_built }}" = "true" ] && [ -s "release-assets/ios/${{ needs.ios.outputs.ipa_name }}" ]; then
               echo "- **iOS (Signed IPA)**: \`${{ needs.ios.outputs.ipa_name }}\`"
-            else
+            elif [ "${{ needs.ios.result }}" = "success" ]; then
               echo "- **iOS**: Unsigned Xcode verification passed; signed IPA omitted because Apple Distribution signing certificate and provisioning profile secrets are not configured."
+            else
+              echo "- **iOS**: iOS job did not produce an artifact (signed IPA requires macOS Xcode signing configuration)."
             fi
             echo ""
             echo "### Security Verification"
@@ -150,8 +154,10 @@ jobs:
             cp "release-assets/android/${{ needs.android.outputs.debug_apk_name }}" publish-files/
           fi
           cp release-assets/android/android-build-info.txt publish-files/
-          cp release-assets/ios/ios-build-info.txt publish-files/
-          if [ "${{ needs.ios.outputs.ipa_built }}" = "true" ] && [ -s "release-assets/ios/${{ needs.ios.outputs.ipa_name }}" ]; then
+          if [ -f release-assets/ios/ios-build-info.txt ]; then
+            cp release-assets/ios/ios-build-info.txt publish-files/
+          fi
+          if [ "${{ needs.ios.result }}" = "success" ] && [ "${{ needs.ios.outputs.ipa_built }}" = "true" ] && [ -s "release-assets/ios/${{ needs.ios.outputs.ipa_name }}" ]; then
             cp "release-assets/ios/${{ needs.ios.outputs.ipa_name }}" publish-files/
           fi
           (cd publish-files && sha256sum * > SHA256SUMS.txt)
@@ -167,6 +173,7 @@ jobs:
           body_path: RELEASE_NOTES.md
           draft: false
           prerelease: ${{ contains(needs.verify.outputs.version, '-') }}
+          make_latest: ${{ contains(needs.verify.outputs.version, '-') && 'false' || 'true' }}
           fail_on_unmatched_files: true
           overwrite_files: true
           files: |

@@ -35,6 +35,9 @@ on:
         description: 'Whether signed release APK succeeded'
         value: ${{ jobs.build-android.outputs.signed_release_built }}
 
+permissions:
+  contents: write
+
 jobs:
   build-android:
     runs-on: ubuntu-latest
@@ -184,3 +187,28 @@ jobs:
           name: nova-android-${{ steps.meta.outputs.version }}
           path: artifacts/android/
           retention-days: 30
+
+      - name: Publish APK to GitHub Releases (latest pre-release on main/manual builds)
+        if: github.event_name != 'workflow_call' && github.event_name != 'pull_request'
+        uses: softprops/action-gh-release@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: latest
+          target_commitish: ${{ github.sha }}
+          name: NOVA Chat Latest Android Build
+          body: |
+            Automated Android build from `${{ github.ref_name }}` (`${{ github.sha }}`).
+
+            - **Signed Release APK**: `${{ steps.collect.outputs.release_apk_name || 'Not built (add Android keystore secrets in Settings -> Secrets -> Actions)' }}`
+            - **Installable Debug APK**: `${{ steps.collect.outputs.debug_apk_name }}`
+
+            > For an official versioned production release (e.g. `v1.0.0`), push a semantic version tag after configuring the Android signing secrets.
+          draft: false
+          prerelease: true
+          make_latest: 'false'
+          fail_on_unmatched_files: true
+          overwrite_files: true
+          files: |
+            artifacts/android/*.apk
+            artifacts/android/android-build-info.txt

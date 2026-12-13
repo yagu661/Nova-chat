@@ -1,0 +1,245 @@
+name: iOS Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Semantic version (e.g. 1.0.0)'
+        required: false
+        default: '1.0.0'
+      upload_testflight:
+        description: 'Upload signed IPA to TestFlight when App Store Connect API secrets exist'
+        required: false
+        default: false
+        type: boolean
+  workflow_call:
+    inputs:
+      version:
+        required: true
+        type: string
+      upload_testflight:
+        required: false
+        default: false
+        type: boolean
+    outputs:
+      ipa_built:
+        description: 'Whether a signed IPA package was produced'
+        value: ${{ jobs.build-ios.outputs.ipa_built }}
+      ipa_name:
+        description: 'Generated IPA filename'
+        value: ${{ jobs.build-ios.outputs.ipa_name }}
+
+jobs:
+  build-ios:
+    runs-on: macos-latest
+    outputs:
+      ipa_built: ${{ steps.collect.outputs.ipa_built }}
+      ipa_name: ${{ steps.collect.outputs.ipa_name }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run TypeScript checks and automated security tests
+        run: |
+          npm run lint
+          npm test
+
+      - name: Build production web bundle
+        run: npm run build
+
+      - name: Resolve version metadata
+        id: meta
+        run: |
+          if [ -n "${{ inputs.version }}" ]; then
+            VERSION="${{ inputs.version }}"
+          elif [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION="0.0.0-${GITHUB_SHA::7}"
+          fi
+          echo "version=${VERSION#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Scaffold & sync Capacitor iOS project
+        env:
+          NOVA_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          npm install --no-save @capacitor/core @capacitor/cli @capacitor/ios
+          npx cap add ios
+          npx cap sync ios
+          node scripts/patch-native-builds.mjs
+
+      - name: Check Apple signing & provisioning secrets
+        id: sign_check
+        env:
+          P12_B64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+          P12_PASS: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          PROV_B64: ${{ secrets.APPLE_PROVISIONING_PROFILE_BASE64 }}
+          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          if [ -n "$P12_B64" ] && [ -n "$P12_PASS" ] && [ -n "$PROV_B64" ] && [ -n "$TEAM_ID" ]; then
+            echo "can_sign=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "can_sign=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Apple signing secrets not configured. Building unarchived/simulator verification build; an installable IPA requires Apple Distribution certificate and provisioning profile secrets."
+          fi
+
+      - name: Import Apple Signing Certificate & Provisioning Profile
+        if: steps.sign_check.outputs.can_sign == 'true'
+        env:
+          APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_PROVISIONING_PROFILE_BASE64: ${{ secrets.APPLE_PROVISIONING_PROFILE_BASE64 }}
+        run: |
+          KEYCHAIN_PATH="$RUNNER_TEMP/nova-signing.keychain-db"
+          KEYCHAIN_PASS="$(openssl rand -hex 16)"
+          echo "KEYCHAIN_PATH=$KEYCHAIN_PATH" >> "$GITHUB_ENV"
+
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+
+          echo "$APPLE_CERTIFICATE_P12_BASE64" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security list-keychain -d user -s "$KEYCHAIN_PATH"
+
+          mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+          PROFILE_PATH="$RUNNER_TEMP/profile.mobileprovision"
+          echo "$APPLE_PROVISIONING_PROFILE_BASE64" | base64 --decode > "$PROFILE_PATH"
+          UUID=$(/usr/libexec/PlistBuddy -c 'Print :UUID' /dev/stdin <<< "$(security cms -D -i "$PROFILE_PATH")")
+          NAME=$(/usr/libexec/PlistBuddy -c 'Print :Name' /dev/stdin <<< "$(security cms -D -i "$PROFILE_PATH")")
+          cp "$PROFILE_PATH" "$HOME/Library/MobileDevice/Provisioning Profiles/${UUID}.mobileprovision"
+          echo "PROFILE_NAME=$NAME" >> "$GITHUB_ENV"
+          echo "PROFILE_UUID=$UUID" >> "$GITHUB_ENV"
+          rm -f "$RUNNER_TEMP/cert.p12" "$PROFILE_PATH"
+
+      - name: Build Signed iOS Archive and Export IPA
+        if: steps.sign_check.outputs.can_sign == 'true'
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_EXPORT_METHOD: ${{ secrets.APPLE_EXPORT_METHOD || 'app-store-connect' }}
+        run: |
+          mkdir -p build/ios-export
+          cat > "$RUNNER_TEMP/ExportOptions.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key>
+            <string>${APPLE_EXPORT_METHOD}</string>
+            <key>teamID</key>
+            <string>${APPLE_TEAM_ID}</string>
+            <key>signingStyle</key>
+            <string>manual</string>
+            <key>provisioningProfiles</key>
+            <dict>
+              <key>chat.nova.app</key>
+              <string>${PROFILE_NAME}</string>
+            </dict>
+            <key>stripSwiftSymbols</key>
+            <true/>
+          </dict>
+          </plist>
+          EOF
+
+          xcodebuild -project ios/App/App.xcodeproj \
+            -scheme App \
+            -configuration Release \
+            -sdk iphoneos \
+            -archivePath "$PWD/build/NovaChat.xcarchive" \
+            DEVELOPMENT_TEAM="$APPLE_TEAM_ID" \
+            CODE_SIGN_STYLE=Manual \
+            PROVISIONING_PROFILE_SPECIFIER="$PROFILE_NAME" \
+            archive
+
+          xcodebuild -exportArchive \
+            -archivePath "$PWD/build/NovaChat.xcarchive" \
+            -exportPath "$PWD/build/ios-export" \
+            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist"
+
+      - name: Build iOS Verification Archive (Unsigned CI Check when signing secrets omitted)
+        if: steps.sign_check.outputs.can_sign == 'false'
+        run: |
+          mkdir -p build
+          xcodebuild -project ios/App/App.xcodeproj \
+            -scheme App \
+            -configuration Release \
+            -sdk iphoneos \
+            -archivePath "$PWD/build/NovaChat-unsigned.xcarchive" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            archive
+
+      - name: Upload Signed IPA to TestFlight / App Store Connect (Optional)
+        if: |
+          steps.sign_check.outputs.can_sign == 'true' &&
+          (inputs.upload_testflight == true || startsWith(github.ref, 'refs/tags/v')) &&
+          secrets.APP_STORE_CONNECT_API_KEY_ID != '' &&
+          secrets.APP_STORE_CONNECT_ISSUER_ID != '' &&
+          secrets.APP_STORE_CONNECT_API_KEY_BASE64 != ''
+        env:
+          KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
+          ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          KEY_B64: ${{ secrets.APP_STORE_CONNECT_API_KEY_BASE64 }}
+        run: |
+          mkdir -p "$HOME/.appstoreconnect/private_keys"
+          echo "$KEY_B64" | base64 --decode > "$HOME/.appstoreconnect/private_keys/AuthKey_${KEY_ID}.p8"
+          IPA_FILE=$(find build/ios-export -name '*.ipa' | head -n 1)
+          xcrun altool --upload-app -f "$IPA_FILE" -t ios --apiKey "$KEY_ID" --apiIssuer "$ISSUER_ID"
+          rm -f "$HOME/.appstoreconnect/private_keys/AuthKey_${KEY_ID}.p8"
+
+      - name: Collect iOS artifacts and build info
+        id: collect
+        run: |
+          mkdir -p artifacts/ios
+          VER="${{ steps.meta.outputs.version }}"
+          IPA_SRC=$(find build/ios-export -name '*.ipa' 2>/dev/null | head -n 1 || true)
+          if [ -n "$IPA_SRC" ]; then
+            IPA_NAME="nova-chat-v${VER}-signed.ipa"
+            cp "$IPA_SRC" "artifacts/ios/${IPA_NAME}"
+            echo "ipa_built=true" >> "$GITHUB_OUTPUT"
+            echo "ipa_name=${IPA_NAME}" >> "$GITHUB_OUTPUT"
+          else
+            echo "ipa_built=false" >> "$GITHUB_OUTPUT"
+            echo "ipa_name=" >> "$GITHUB_OUTPUT"
+          fi
+
+          if [ -d build/NovaChat.xcarchive ]; then
+            tar -czf "artifacts/ios/nova-chat-v${VER}.xcarchive.tar.gz" -C build NovaChat.xcarchive
+          elif [ -d build/NovaChat-unsigned.xcarchive ]; then
+            tar -czf "artifacts/ios/nova-chat-v${VER}-unsigned.xcarchive.tar.gz" -C build NovaChat-unsigned.xcarchive
+          fi
+
+          {
+            echo "NOVA Chat iOS Build Information"
+            echo "Version: v${VER}"
+            echo "Commit: ${GITHUB_SHA}"
+            echo "Date (UTC): $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "Signed IPA Generated: $([ -n "$IPA_SRC" ] && echo 'yes' || echo 'no (Apple signing secrets not configured)')"
+            (cd artifacts/ios && shasum -a 256 *)
+          } > artifacts/ios/ios-build-info.txt
+
+      - name: Cleanup temporary keychain
+        if: always() && env.KEYCHAIN_PATH != ''
+        run: security delete-keychain "$KEYCHAIN_PATH" || true
+
+      - name: Upload iOS build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: nova-ios-${{ steps.meta.outputs.version }}
+          path: artifacts/ios/
+          retention-days: 30

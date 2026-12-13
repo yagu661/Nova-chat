@@ -1,0 +1,29 @@
+node_modules/
+build/
+dist/
+coverage/
+.DS_Store
+*.log
+.env*
+!.env.example
+
+# Cryptographic keys, user backups, and signing credentials (NEVER commit)
+*.novakey
+*.keystore
+*.jks
+*.p12
+*.cer
+*.mobileprovision
+*.pem
+*.key
+key.properties
+ExportOptions.plist
+AuthKey_*.p8
+
+# Generated native Capacitor workspaces & build outputs
+android/
+ios/
+*.apk
+*.aab
+*.ipa
+*.xcarchive

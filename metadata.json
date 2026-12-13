@@ -1,0 +1,6 @@
+{
+  "name": "NOVA Chat",
+  "description": "Privacy-first, end-to-end encrypted messaging application with user-controlled cryptographic identities, authenticated invitation keys, forward-secret sessions, and an encrypted temporary relay.",
+  "requestFramePermissions": ["microphone", "camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

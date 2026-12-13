@@ -1,0 +1,163 @@
+name: Android Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Semantic version (e.g. 1.0.0)'
+        required: false
+        default: '1.0.0'
+  workflow_call:
+    inputs:
+      version:
+        required: true
+        type: string
+    outputs:
+      debug_apk_name:
+        description: 'Generated debug APK filename'
+        value: ${{ jobs.build-android.outputs.debug_apk_name }}
+      release_apk_name:
+        description: 'Generated signed release APK filename'
+        value: ${{ jobs.build-android.outputs.release_apk_name }}
+      signed_release_built:
+        description: 'Whether signed release APK succeeded'
+        value: ${{ jobs.build-android.outputs.signed_release_built }}
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+    outputs:
+      debug_apk_name: ${{ steps.collect.outputs.debug_apk_name }}
+      release_apk_name: ${{ steps.collect.outputs.release_apk_name }}
+      signed_release_built: ${{ steps.collect.outputs.signed_release_built }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Setup Java 21 for Android Gradle
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run TypeScript checks and automated security tests
+        run: |
+          npm run lint
+          npm test
+
+      - name: Build production web bundle
+        run: npm run build
+
+      - name: Resolve version metadata
+        id: meta
+        run: |
+          if [ -n "${{ inputs.version }}" ]; then
+            VERSION="${{ inputs.version }}"
+          elif [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION="0.0.0-${GITHUB_SHA::7}"
+          fi
+          echo "version=${VERSION#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Scaffold & sync Capacitor Android project
+        env:
+          NOVA_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          npm install --no-save @capacitor/core @capacitor/cli @capacitor/android
+          npx cap add android
+          npx cap sync android
+          node scripts/patch-native-builds.mjs
+
+      - name: Build Debug APK
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Check release signing secrets
+        id: sign_check
+        env:
+          KS_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$KS_B64" ] && [ -n "$KS_PASS" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASS" ]; then
+            echo "can_sign=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "can_sign=false" >> "$GITHUB_OUTPUT"
+            if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+              echo "::error::Missing Android release signing secrets (ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD). Refusing to publish unsigned production release."
+              exit 1
+            fi
+          fi
+
+      - name: Build Signed Release APK
+        if: steps.sign_check.outputs.can_sign == 'true'
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > android/app/release.keystore
+          cd android
+          ./gradlew assembleRelease --no-daemon \
+            -Pandroid.injected.signing.store.file="$PWD/app/release.keystore" \
+            -Pandroid.injected.signing.store.password="$ANDROID_KEYSTORE_PASSWORD" \
+            -Pandroid.injected.signing.key.alias="$ANDROID_KEY_ALIAS" \
+            -Pandroid.injected.signing.key.password="$ANDROID_KEY_PASSWORD"
+          rm -f app/release.keystore
+
+      - name: Collect APK artifacts and build info
+        id: collect
+        run: |
+          mkdir -p artifacts/android
+          VER="${{ steps.meta.outputs.version }}"
+          DEBUG_NAME="nova-chat-v${VER}-debug.apk"
+          cp android/app/build/outputs/apk/debug/app-debug.apk "artifacts/android/${DEBUG_NAME}"
+          echo "debug_apk_name=${DEBUG_NAME}" >> "$GITHUB_OUTPUT"
+
+          if [ -f android/app/build/outputs/apk/release/app-release.apk ]; then
+            REL_NAME="nova-chat-v${VER}-release.apk"
+            cp android/app/build/outputs/apk/release/app-release.apk "artifacts/android/${REL_NAME}"
+            echo "release_apk_name=${REL_NAME}" >> "$GITHUB_OUTPUT"
+            echo "signed_release_built=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "release_apk_name=" >> "$GITHUB_OUTPUT"
+            echo "signed_release_built=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          {
+            echo "NOVA Chat Android Build Information"
+            echo "Version: v${VER}"
+            echo "Commit: ${GITHUB_SHA}"
+            echo "Date (UTC): $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "FLAG_SECURE: Enabled in MainActivity"
+            (cd artifacts/android && sha256sum *.apk)
+          } > artifacts/android/android-build-info.txt
+
+      - name: Upload Android build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: nova-android-${{ steps.meta.outputs.version }}
+          path: artifacts/android/
+          retention-days: 30

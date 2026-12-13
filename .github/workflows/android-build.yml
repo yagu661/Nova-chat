@@ -60,7 +60,7 @@ jobs:
           cache-dependency-path: package-lock.json
 
       - name: Setup Java 21 for Android Gradle
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: 'temurin'
           java-version: '21'
@@ -188,6 +188,16 @@ jobs:
           path: artifacts/android/
           retention-days: 30
 
+      - name: Prepare Latest Build release assets
+        if: github.event_name != 'workflow_call' && github.event_name != 'pull_request'
+        run: |
+          mkdir -p artifacts/latest
+          cp "artifacts/android/${{ steps.collect.outputs.debug_apk_name }}" artifacts/latest/NOVA-Chat-Latest-Android-debug.apk
+          if [ "${{ steps.collect.outputs.signed_release_built }}" = "true" ]; then
+            cp "artifacts/android/${{ steps.collect.outputs.release_apk_name }}" artifacts/latest/NOVA-Chat-Latest-Android.apk
+          fi
+          cp artifacts/android/android-build-info.txt artifacts/latest/android-build-info.txt
+
       - name: Publish APK to GitHub Releases (latest pre-release on main/manual builds)
         if: github.event_name != 'workflow_call' && github.event_name != 'pull_request'
         uses: softprops/action-gh-release@v2
@@ -200,8 +210,8 @@ jobs:
           body: |
             Automated Android build from `${{ github.ref_name }}` (`${{ github.sha }}`).
 
-            - **Signed Release APK**: `${{ steps.collect.outputs.release_apk_name || 'Not built (add Android keystore secrets in Settings -> Secrets -> Actions)' }}`
-            - **Installable Debug APK**: `${{ steps.collect.outputs.debug_apk_name }}`
+            - **Signed Release APK**: `${{ steps.collect.outputs.signed_release_built == 'true' && 'NOVA-Chat-Latest-Android.apk' || 'Not built (add Android keystore secrets in Settings -> Secrets -> Actions)' }}`
+            - **Installable Debug APK**: `NOVA-Chat-Latest-Android-debug.apk` (`${{ steps.collect.outputs.debug_apk_name }}`)
 
             > For an official versioned production release (e.g. `v1.0.0`), push a semantic version tag after configuring the Android signing secrets.
           draft: false
@@ -210,5 +220,4 @@ jobs:
           fail_on_unmatched_files: true
           overwrite_files: true
           files: |
-            artifacts/android/*.apk
-            artifacts/android/android-build-info.txt
+            artifacts/latest/*

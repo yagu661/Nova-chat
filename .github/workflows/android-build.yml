@@ -44,6 +44,7 @@ jobs:
         with:
           node-version: '22'
           cache: 'npm'
+          cache-dependency-path: package-lock.json
 
       - name: Setup Java 21 for Android Gradle
         uses: actions/setup-java@v4
@@ -55,7 +56,7 @@ jobs:
         uses: android-actions/setup-android@v3
 
       - name: Install dependencies
-        run: npm ci
+        run: npm ci --legacy-peer-deps
 
       - name: Run TypeScript checks and automated security tests
         run: |
@@ -81,7 +82,7 @@ jobs:
         env:
           NOVA_VERSION: ${{ steps.meta.outputs.version }}
         run: |
-          npm install --no-save @capacitor/core @capacitor/cli @capacitor/android
+          npm install --no-save --legacy-peer-deps @capacitor/core@^8 @capacitor/cli@^8 @capacitor/android@^8
           npx cap add android
           npx cap sync android
           node scripts/patch-native-builds.mjs
@@ -118,20 +119,24 @@ jobs:
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > android/app/release.keystore
+          trap 'rm -f "$GITHUB_WORKSPACE/android/app/release.keystore"' EXIT
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > android/app/release.keystore
           cd android
           ./gradlew assembleRelease --no-daemon \
             -Pandroid.injected.signing.store.file="$PWD/app/release.keystore" \
             -Pandroid.injected.signing.store.password="$ANDROID_KEYSTORE_PASSWORD" \
             -Pandroid.injected.signing.key.alias="$ANDROID_KEY_ALIAS" \
             -Pandroid.injected.signing.key.password="$ANDROID_KEY_PASSWORD"
-          rm -f app/release.keystore
 
       - name: Collect APK artifacts and build info
         id: collect
         run: |
           mkdir -p artifacts/android
           VER="${{ steps.meta.outputs.version }}"
+          if [ ! -f android/app/build/outputs/apk/debug/app-debug.apk ]; then
+            echo "::error::Expected Debug APK not found at android/app/build/outputs/apk/debug/app-debug.apk"
+            exit 1
+          fi
           DEBUG_NAME="nova-chat-v${VER}-debug.apk"
           cp android/app/build/outputs/apk/debug/app-debug.apk "artifacts/android/${DEBUG_NAME}"
           echo "debug_apk_name=${DEBUG_NAME}" >> "$GITHUB_OUTPUT"
@@ -142,6 +147,10 @@ jobs:
             echo "release_apk_name=${REL_NAME}" >> "$GITHUB_OUTPUT"
             echo "signed_release_built=true" >> "$GITHUB_OUTPUT"
           else
+            if [ "${{ steps.sign_check.outputs.can_sign }}" = "true" ]; then
+              echo "::error::Signed release build completed but app-release.apk was not generated."
+              exit 1
+            fi
             echo "release_apk_name=" >> "$GITHUB_OUTPUT"
             echo "signed_release_built=false" >> "$GITHUB_OUTPUT"
           fi

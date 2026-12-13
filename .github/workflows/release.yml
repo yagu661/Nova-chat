@@ -3,7 +3,13 @@ name: Release Pipeline
 on:
   push:
     tags:
-      - 'v*.*.*'
+      - 'v[0-9]*.[0-9]*.[0-9]*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing semantic version tag to build & publish (e.g. v1.0.0)'
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -15,8 +21,24 @@ jobs:
       version: ${{ steps.meta.outputs.version }}
       tag: ${{ steps.meta.outputs.tag }}
     steps:
+      - name: Resolve release tag
+        id: resolve_tag
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid semantic version tag '$TAG'. Expected format like v1.0.0 or v1.0.1."
+            exit 1
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.resolve_tag.outputs.tag }}
 
       - name: Setup Node.js 22
         uses: actions/setup-node@v4
@@ -37,7 +59,7 @@ jobs:
       - name: Extract semantic version
         id: meta
         run: |
-          TAG="${GITHUB_REF_NAME}"
+          TAG="${{ steps.resolve_tag.outputs.tag }}"
           VERSION="${TAG#v}"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
@@ -47,6 +69,8 @@ jobs:
     uses: ./.github/workflows/android-build.yml
     with:
       version: ${{ needs.verify.outputs.version }}
+      ref: ${{ needs.verify.outputs.tag }}
+      require_signed_release: true
     secrets: inherit
 
   ios:
@@ -54,6 +78,7 @@ jobs:
     uses: ./.github/workflows/ios-build.yml
     with:
       version: ${{ needs.verify.outputs.version }}
+      ref: ${{ needs.verify.outputs.tag }}
       upload_testflight: true
     secrets: inherit
 
@@ -64,6 +89,7 @@ jobs:
       - name: Checkout repository for changelog generation
         uses: actions/checkout@v4
         with:
+          ref: ${{ needs.verify.outputs.tag }}
           fetch-depth: 0
 
       - name: Download Android artifacts
@@ -80,12 +106,13 @@ jobs:
 
       - name: Verify signed Android release APK exists before publishing
         run: |
-          if [ "${{ needs.android.outputs.signed_release_built }}" != "true" ]; then
-            echo "::error::Signed Android release APK was not generated. Aborting production GitHub Release."
+          APK_FILE="release-assets/android/${{ needs.android.outputs.release_apk_name }}"
+          if [ "${{ needs.android.outputs.signed_release_built }}" != "true" ] || [ ! -s "$APK_FILE" ]; then
+            echo "::error::Signed Android release APK ($APK_FILE) was not generated. Refusing to create an empty or unsigned GitHub Release."
             exit 1
           fi
 
-      - name: Generate Release Notes & Build Manifest
+      - name: Generate Release Notes & Prepare Release Assets
         run: |
           TAG="${{ needs.verify.outputs.tag }}"
           VER="${{ needs.verify.outputs.version }}"
@@ -94,15 +121,15 @@ jobs:
           {
             echo "## NOVA Chat ${TAG}"
             echo ""
-            echo "### Build Information"
-            echo "- **Version**: \`${VER}\`"
-            echo "- **Commit**: \`${GITHUB_SHA}\`"
-            echo "- **Android Signed APK**: \`${{ needs.android.outputs.release_apk_name }}\` (FLAG_SECURE enabled)"
-            echo "- **Android Debug APK**: \`${{ needs.android.outputs.debug_apk_name }}\`"
-            if [ "${{ needs.ios.outputs.ipa_built }}" = "true" ]; then
-              echo "- **iOS Signed IPA**: \`${{ needs.ios.outputs.ipa_name }}\`"
+            echo "### Build & Platform Information"
+            echo "- **Version**: \`${TAG}\` (\`${VER}\`)"
+            echo "- **Commit**: \`$(git rev-parse HEAD)\`"
+            echo "- **Android (Signed Release APK)**: \`${{ needs.android.outputs.release_apk_name }}\` (FLAG_SECURE enabled)"
+            echo "- **Android (Debug APK)**: \`${{ needs.android.outputs.debug_apk_name }}\`"
+            if [ "${{ needs.ios.outputs.ipa_built }}" = "true" ] && [ -s "release-assets/ios/${{ needs.ios.outputs.ipa_name }}" ]; then
+              echo "- **iOS (Signed IPA)**: \`${{ needs.ios.outputs.ipa_name }}\`"
             else
-              echo "- **iOS Artifact**: Xcode archive verification build (configure Apple signing & provisioning secrets to attach a signed IPA)"
+              echo "- **iOS**: Unsigned Xcode verification passed; signed IPA omitted because Apple Distribution signing certificate and provisioning profile secrets are not configured."
             fi
             echo ""
             echo "### Security Verification"
@@ -118,20 +145,29 @@ jobs:
           } > RELEASE_NOTES.md
 
           mkdir -p publish-files
-          cp release-assets/android/*.apk publish-files/
+          cp "release-assets/android/${{ needs.android.outputs.release_apk_name }}" publish-files/
+          if [ -s "release-assets/android/${{ needs.android.outputs.debug_apk_name }}" ]; then
+            cp "release-assets/android/${{ needs.android.outputs.debug_apk_name }}" publish-files/
+          fi
           cp release-assets/android/android-build-info.txt publish-files/
           cp release-assets/ios/ios-build-info.txt publish-files/
-          if [ "${{ needs.ios.outputs.ipa_built }}" = "true" ]; then
-            cp release-assets/ios/*.ipa publish-files/
+          if [ "${{ needs.ios.outputs.ipa_built }}" = "true" ] && [ -s "release-assets/ios/${{ needs.ios.outputs.ipa_name }}" ]; then
+            cp "release-assets/ios/${{ needs.ios.outputs.ipa_name }}" publish-files/
           fi
           (cd publish-files && sha256sum * > SHA256SUMS.txt)
+          ls -lh publish-files/
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           tag_name: ${{ needs.verify.outputs.tag }}
           name: NOVA Chat ${{ needs.verify.outputs.tag }}
           body_path: RELEASE_NOTES.md
           draft: false
           prerelease: ${{ contains(needs.verify.outputs.version, '-') }}
-          files: publish-files/*
+          fail_on_unmatched_files: true
+          overwrite_files: true
+          files: |
+            publish-files/*

@@ -16,6 +16,14 @@ on:
       version:
         required: true
         type: string
+      ref:
+        required: false
+        type: string
+        default: ''
+      require_signed_release:
+        required: false
+        type: boolean
+        default: true
     outputs:
       debug_apk_name:
         description: 'Generated debug APK filename'
@@ -38,6 +46,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
 
       - name: Setup Node.js 22
         uses: actions/setup-node@v4
@@ -107,8 +117,8 @@ jobs:
             echo "can_sign=true" >> "$GITHUB_OUTPUT"
           else
             echo "can_sign=false" >> "$GITHUB_OUTPUT"
-            if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
-              echo "::error::Missing Android release signing secrets (ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD). Refusing to publish unsigned production release."
+            if [[ "${{ github.ref }}" == refs/tags/v* || "${{ inputs.require_signed_release }}" == "true" ]]; then
+              echo "::error::Missing Android release signing secrets (ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD). Refusing to publish an unsigned production release."
               exit 1
             fi
           fi
@@ -135,22 +145,24 @@ jobs:
         run: |
           mkdir -p artifacts/android
           VER="${{ steps.meta.outputs.version }}"
-          if [ ! -f android/app/build/outputs/apk/debug/app-debug.apk ]; then
-            echo "::error::Expected Debug APK not found at android/app/build/outputs/apk/debug/app-debug.apk"
+          DEBUG_APK="android/app/build/outputs/apk/debug/app-debug.apk"
+          if [ ! -f "$DEBUG_APK" ]; then
+            echo "::error::Expected Debug APK not found at $DEBUG_APK"
             exit 1
           fi
-          DEBUG_NAME="nova-chat-v${VER}-debug.apk"
-          cp android/app/build/outputs/apk/debug/app-debug.apk "artifacts/android/${DEBUG_NAME}"
+          DEBUG_NAME="NOVA-Chat-v${VER}-Android-debug.apk"
+          cp "$DEBUG_APK" "artifacts/android/${DEBUG_NAME}"
           echo "debug_apk_name=${DEBUG_NAME}" >> "$GITHUB_OUTPUT"
 
-          if [ -f android/app/build/outputs/apk/release/app-release.apk ]; then
-            REL_NAME="nova-chat-v${VER}-release.apk"
-            cp android/app/build/outputs/apk/release/app-release.apk "artifacts/android/${REL_NAME}"
+          RELEASE_APK="android/app/build/outputs/apk/release/app-release.apk"
+          if [ -f "$RELEASE_APK" ]; then
+            REL_NAME="NOVA-Chat-v${VER}-Android.apk"
+            cp "$RELEASE_APK" "artifacts/android/${REL_NAME}"
             echo "release_apk_name=${REL_NAME}" >> "$GITHUB_OUTPUT"
             echo "signed_release_built=true" >> "$GITHUB_OUTPUT"
           else
             if [ "${{ steps.sign_check.outputs.can_sign }}" = "true" ]; then
-              echo "::error::Signed release build completed but app-release.apk was not generated."
+              echo "::error::Signed release build completed but $RELEASE_APK was not generated."
               exit 1
             fi
             echo "release_apk_name=" >> "$GITHUB_OUTPUT"

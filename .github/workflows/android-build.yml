@@ -38,6 +38,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: android-build-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') && github.event_name != 'workflow_call' }}
+
 jobs:
   build-android:
     runs-on: ubuntu-latest
@@ -69,6 +73,11 @@ jobs:
         uses: android-actions/setup-android@v3
         with:
           packages: 'platform-tools platforms;android-36 build-tools;35.0.0'
+
+      - name: Setup Gradle & Cache Dependencies
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-home-cache-cleanup: true
 
       - name: Install dependencies
         run: npm ci --legacy-peer-deps
@@ -106,7 +115,19 @@ jobs:
         run: |
           cd android
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon
+          max_attempts=3
+          delay=15
+          attempt=1
+          until ./gradlew assembleDebug --no-daemon; do
+            if [ "$attempt" -ge "$max_attempts" ]; then
+              echo "::error::Gradle assembleDebug failed after ${max_attempts} attempts."
+              exit 1
+            fi
+            echo "::warning::Gradle assembleDebug attempt ${attempt} failed (possibly transient Maven rate limit); retrying in ${delay}s..."
+            sleep "$delay"
+            attempt=$((attempt + 1))
+            delay=$((delay * 2))
+          done
 
       - name: Check release signing secrets
         id: sign_check
@@ -137,11 +158,23 @@ jobs:
           trap 'rm -f "$GITHUB_WORKSPACE/android/app/release.keystore"' EXIT
           printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > android/app/release.keystore
           cd android
-          ./gradlew assembleRelease --no-daemon \
+          max_attempts=3
+          delay=15
+          attempt=1
+          until ./gradlew assembleRelease --no-daemon \
             -Pandroid.injected.signing.store.file="$PWD/app/release.keystore" \
             -Pandroid.injected.signing.store.password="$ANDROID_KEYSTORE_PASSWORD" \
             -Pandroid.injected.signing.key.alias="$ANDROID_KEY_ALIAS" \
-            -Pandroid.injected.signing.key.password="$ANDROID_KEY_PASSWORD"
+            -Pandroid.injected.signing.key.password="$ANDROID_KEY_PASSWORD"; do
+            if [ "$attempt" -ge "$max_attempts" ]; then
+              echo "::error::Gradle assembleRelease failed after ${max_attempts} attempts."
+              exit 1
+            fi
+            echo "::warning::Gradle assembleRelease attempt ${attempt} failed; retrying in ${delay}s..."
+            sleep "$delay"
+            attempt=$((attempt + 1))
+            delay=$((delay * 2))
+          done
 
       - name: Collect APK artifacts and build info
         id: collect

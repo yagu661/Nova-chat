@@ -130,10 +130,12 @@ jobs:
             echo "- **Android (Debug APK)**: \`${{ needs.android.outputs.debug_apk_name }}\`"
             if [ "${{ needs.ios.result }}" = "success" ] && [ "${{ needs.ios.outputs.ipa_built }}" = "true" ] && [ -s "release-assets/ios/${{ needs.ios.outputs.ipa_name }}" ]; then
               echo "- **iOS (Signed IPA)**: \`${{ needs.ios.outputs.ipa_name }}\`"
+            elif [ "${{ needs.ios.result }}" = "success" ] && [ -n "${{ needs.ios.outputs.unsigned_ipa_name }}" ] && [ -s "release-assets/ios/${{ needs.ios.outputs.unsigned_ipa_name }}" ]; then
+              echo "- **iOS (Unsigned IPA)**: \`${{ needs.ios.outputs.unsigned_ipa_name }}\` (sideloadable via AltStore/Sideloadly; add Apple secrets for signed IPA)"
             elif [ "${{ needs.ios.result }}" = "success" ]; then
-              echo "- **iOS**: Unsigned Xcode verification passed; signed IPA omitted because Apple Distribution signing certificate and provisioning profile secrets are not configured."
+              echo "- **iOS**: Unsigned Xcode verification passed; no IPA generated."
             else
-              echo "- **iOS**: iOS job did not produce an artifact (signed IPA requires macOS Xcode signing configuration)."
+              echo "- **iOS**: iOS job did not produce an artifact."
             fi
             echo ""
             echo "### Security Verification"
@@ -159,6 +161,8 @@ jobs:
           fi
           if [ "${{ needs.ios.result }}" = "success" ] && [ "${{ needs.ios.outputs.ipa_built }}" = "true" ] && [ -s "release-assets/ios/${{ needs.ios.outputs.ipa_name }}" ]; then
             cp "release-assets/ios/${{ needs.ios.outputs.ipa_name }}" publish-files/
+          elif [ "${{ needs.ios.result }}" = "success" ] && [ -n "${{ needs.ios.outputs.unsigned_ipa_name }}" ] && [ -s "release-assets/ios/${{ needs.ios.outputs.unsigned_ipa_name }}" ]; then
+            cp "release-assets/ios/${{ needs.ios.outputs.unsigned_ipa_name }}" publish-files/
           fi
           (cd publish-files && sha256sum * > SHA256SUMS.txt)
           ls -lh publish-files/

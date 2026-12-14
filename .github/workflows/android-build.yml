@@ -239,14 +239,14 @@ jobs:
         with:
           tag_name: latest
           target_commitish: ${{ github.sha }}
-          name: NOVA Chat Latest Android Build
+          name: NOVA Chat Latest Builds
           body: |
-            Automated Android build from `${{ github.ref_name }}` (`${{ github.sha }}`).
+            Automated mobile builds from `${{ github.ref_name }}` (`${{ github.sha }}`).
 
-            - **Signed Release APK**: `${{ steps.collect.outputs.signed_release_built == 'true' && 'NOVA-Chat-Latest-Android.apk' || 'Not built (add Android keystore secrets in Settings -> Secrets -> Actions)' }}`
-            - **Installable Debug APK**: `NOVA-Chat-Latest-Android-debug.apk` (`${{ steps.collect.outputs.debug_apk_name }}`)
+            - **Android APK**: `${{ steps.collect.outputs.signed_release_built == 'true' && 'NOVA-Chat-Latest-Android.apk (signed)' || 'NOVA-Chat-Latest-Android-debug.apk (debug; add Android keystore secrets for signed APK)' }}`
+            - **iOS IPA**: `NOVA-Chat-Latest-iOS.ipa` (signed, when Apple secrets are set) or `NOVA-Chat-Latest-iOS-unsigned.ipa`
 
-            > For an official versioned production release (e.g. `v1.0.0`), push a semantic version tag after configuring the Android signing secrets.
+            > For official versioned production releases (e.g. `v1.0.0`), push a semantic version tag or run **Release Pipeline**.
           draft: false
           prerelease: true
           make_latest: 'false'

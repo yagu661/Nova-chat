@@ -34,8 +34,18 @@ on:
         description: 'Whether a signed IPA package was produced'
         value: ${{ jobs.build-ios.outputs.ipa_built }}
       ipa_name:
-        description: 'Generated IPA filename'
+        description: 'Generated signed IPA filename'
         value: ${{ jobs.build-ios.outputs.ipa_name }}
+      unsigned_ipa_name:
+        description: 'Generated unsigned IPA filename'
+        value: ${{ jobs.build-ios.outputs.unsigned_ipa_name }}
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ios-build-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') && github.event_name != 'workflow_call' }}
 
 jobs:
   build-ios:
@@ -43,6 +53,7 @@ jobs:
     outputs:
       ipa_built: ${{ steps.collect.outputs.ipa_built }}
       ipa_name: ${{ steps.collect.outputs.ipa_name }}
+      unsigned_ipa_name: ${{ steps.collect.outputs.unsigned_ipa_name }}
 
     steps:
       - name: Checkout repository
@@ -58,7 +69,14 @@ jobs:
           cache-dependency-path: package-lock.json
 
       - name: Install dependencies
-        run: npm ci --legacy-peer-deps
+        run: |
+          npm ci --legacy-peer-deps
+          ARCH="$(uname -m)"
+          if { [ "$ARCH" = "arm64" ] && [ ! -d "node_modules/@typescript/typescript-darwin-arm64" ]; } || \
+             { [ "$ARCH" = "x86_64" ] && [ ! -d "node_modules/@typescript/typescript-darwin-x64" ]; }; then
+            echo "::warning::Lockfile is missing macOS (${ARCH}) optional native packages; resolving macOS binaries..."
+            npm install --no-save --legacy-peer-deps
+          fi
 
       - name: Run TypeScript checks and automated security tests
         run: |
@@ -236,13 +254,24 @@ jobs:
             cp "$IPA_SRC" "artifacts/ios/${IPA_NAME}"
             echo "ipa_built=true" >> "$GITHUB_OUTPUT"
             echo "ipa_name=${IPA_NAME}" >> "$GITHUB_OUTPUT"
+            echo "unsigned_ipa_name=" >> "$GITHUB_OUTPUT"
           else
             if [ "${{ steps.sign_check.outputs.can_sign }}" = "true" ]; then
               echo "::error::Apple signing secrets were provided, but no distributable signed IPA was generated."
               exit 1
             fi
+            APP_BUNDLE=$(find build/NovaChat-unsigned.xcarchive/Products/Applications -maxdepth 1 -name '*.app' 2>/dev/null | head -n 1 || true)
+            if [ -z "$APP_BUNDLE" ] || [ ! -d "$APP_BUNDLE" ]; then
+              echo "::error::Expected compiled iOS .app bundle inside build/NovaChat-unsigned.xcarchive/Products/Applications"
+              exit 1
+            fi
+            mkdir -p build/unsigned-ipa/Payload
+            cp -R "$APP_BUNDLE" build/unsigned-ipa/Payload/
+            UNSIGNED_IPA_NAME="NOVA-Chat-v${VER}-iOS-unsigned.ipa"
+            (cd build/unsigned-ipa && zip -qry "${GITHUB_WORKSPACE}/artifacts/ios/${UNSIGNED_IPA_NAME}" Payload)
             echo "ipa_built=false" >> "$GITHUB_OUTPUT"
             echo "ipa_name=" >> "$GITHUB_OUTPUT"
+            echo "unsigned_ipa_name=${UNSIGNED_IPA_NAME}" >> "$GITHUB_OUTPUT"
           fi
 
           if [ -d build/NovaChat.xcarchive ]; then
@@ -256,7 +285,7 @@ jobs:
             echo "Version: v${VER}"
             echo "Commit: ${GITHUB_SHA}"
             echo "Date (UTC): $(date -u +%Y-%m-%dT%H:%M:%SZ)"
-            echo "Signed IPA Generated: $([ "${{ steps.sign_check.outputs.can_sign }}" = "true" ] && [ -n "$IPA_SRC" ] && echo 'yes' || echo 'no (Apple signing secrets not configured)')"
+            echo "Signed IPA Generated: $([ "${{ steps.sign_check.outputs.can_sign }}" = "true" ] && [ -n "$IPA_SRC" ] && echo 'yes' || echo 'no (unsigned .ipa packaged for sideloading; add Apple signing secrets for signed distribution)')"
             (cd artifacts/ios && shasum -a 256 *)
           } > artifacts/ios/ios-build-info.txt
 
@@ -270,3 +299,38 @@ jobs:
           name: nova-ios-${{ steps.meta.outputs.version }}
           path: artifacts/ios/
           retention-days: 30
+
+      - name: Prepare Latest iOS release assets
+        if: github.event_name != 'workflow_call' && github.event_name != 'pull_request'
+        run: |
+          mkdir -p artifacts/latest-ios
+          if [ "${{ steps.collect.outputs.ipa_built }}" = "true" ]; then
+            cp "artifacts/ios/${{ steps.collect.outputs.ipa_name }}" artifacts/latest-ios/NOVA-Chat-Latest-iOS.ipa
+          elif [ -n "${{ steps.collect.outputs.unsigned_ipa_name }}" ]; then
+            cp "artifacts/ios/${{ steps.collect.outputs.unsigned_ipa_name }}" artifacts/latest-ios/NOVA-Chat-Latest-iOS-unsigned.ipa
+          fi
+          cp artifacts/ios/ios-build-info.txt artifacts/latest-ios/ios-build-info.txt
+
+      - name: Publish iOS IPA to GitHub Releases (latest pre-release on main/manual builds)
+        if: github.event_name != 'workflow_call' && github.event_name != 'pull_request'
+        uses: softprops/action-gh-release@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: latest
+          target_commitish: ${{ github.sha }}
+          name: NOVA Chat Latest Builds
+          body: |
+            Automated mobile builds from `${{ github.ref_name }}` (`${{ github.sha }}`).
+
+            - **Android APK**: `NOVA-Chat-Latest-Android.apk` (signed, when Android keystore secrets are set) or `NOVA-Chat-Latest-Android-debug.apk`
+            - **iOS IPA**: `${{ steps.collect.outputs.ipa_built == 'true' && 'NOVA-Chat-Latest-iOS.ipa (signed)' || 'NOVA-Chat-Latest-iOS-unsigned.ipa (unsigned for AltStore/Sideloadly; add Apple secrets for signed IPA)' }}`
+
+            > For official versioned production releases (e.g. `v1.0.0`), push a semantic version tag or run **Release Pipeline**.
+          draft: false
+          prerelease: true
+          make_latest: 'false'
+          fail_on_unmatched_files: true
+          overwrite_files: true
+          files: |
+            artifacts/latest-ios/*

@@ -381,14 +381,15 @@ export const OnboardingViews: React.FC<OnboardingViewsProps> = ({
 
             <div>
               <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                Vault Passphrase (Optional)
+                Vault Passphrase (Optional, min 8 characters if set)
               </label>
               <div className="relative">
                 <input
                   type={showPass ? 'text' : 'password'}
+                  minLength={vaultPass.trim().length > 0 ? 8 : undefined}
                   value={vaultPass}
                   onChange={(e) => setVaultPass(e.target.value)}
-                  placeholder="Recommended: locks your local vault at rest"
+                  placeholder="Recommended: min 8 chars to lock your local vault"
                   className="w-full h-11 pl-3.5 pr-10 rounded-2xl bg-slate-50 dark:bg-[#08080E] border border-slate-200 dark:border-[#25253B] text-sm text-slate-900 dark:text-white placeholder-slate-400 dark:placeholder-slate-500 focus:outline-none focus:border-violet-500"
                 />
                 <button

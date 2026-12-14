@@ -7,6 +7,7 @@
  */
 
 import { generateRandomId } from '../crypto/primitives';
+import { verifySignedRelayTime } from '../expiration/expiration';
 import { NovaIdentity, signObject } from '../identity/identity';
 import {
   InvitationCommitment,
@@ -14,6 +15,7 @@ import {
   JoinHandshakePayload,
 } from '../connection/invitation';
 import {
+  RelayAckPollRequest,
   RelayAckRequest,
   RelayEnvelope,
   RelayEnvelopeKind,
@@ -24,7 +26,10 @@ import {
 
 export interface RelayClientHandlers {
   onStatusChange: (status: 'disconnected' | 'connecting' | 'authenticated') => void;
-  onServerTime: (serverTimestamp: number) => void;
+  onServerTime: (
+    serverTimestamp: number,
+    relayMeta?: { relayServerPubB64: string; relayTimeSigB64: string }
+  ) => void;
   onEnvelope: (envelope: RelayEnvelope) => void;
   onJoinRequest: (joinPayload: JoinHandshakePayload) => void;
   onJoinAck: (ackPayload: JoinAcceptAckPayload) => void;
@@ -40,6 +45,7 @@ export class NovaRelayClient {
   private pingTimer: ReturnType<typeof setInterval> | null = null;
   private pendingOutbox: RelayEnvelope[] = [];
   private processedIds = new Set<string>();
+  private pinnedRelayPubB64: string | null = null;
   private disposed = false;
 
   constructor(handlers: RelayClientHandlers) {
@@ -102,7 +108,25 @@ export class NovaRelayClient {
 
     switch (msg.type) {
       case 'challenge': {
-        this.handlers.onServerTime(msg.serverTimestamp);
+        if (
+          !verifySignedRelayTime({
+            serverTimestamp: msg.serverTimestamp,
+            relaySignPubB64: msg.relaySignPubB64,
+            signatureB64: msg.timeSignatureB64,
+          })
+        ) {
+          this.handlers.onError('Relay challenge timestamp signature invalid — closing connection');
+          this.ws?.close();
+          return;
+        }
+        if (this.pinnedRelayPubB64 && this.pinnedRelayPubB64 !== msg.relaySignPubB64) {
+          this.handlers.onError('Relay signing key changed unexpectedly during session');
+        }
+        this.pinnedRelayPubB64 = msg.relaySignPubB64;
+        this.handlers.onServerTime(msg.serverTimestamp, {
+          relayServerPubB64: msg.relaySignPubB64,
+          relayTimeSigB64: msg.timeSignatureB64,
+        });
         const timestamp = Date.now();
         const sig = signObject(this.identity, {
           nonce: msg.nonce,
@@ -121,7 +145,6 @@ export class NovaRelayClient {
         break;
       }
       case 'authenticated': {
-        this.handlers.onServerTime(msg.serverTimestamp);
         this.handlers.onStatusChange('authenticated');
         if (this.pingTimer) clearInterval(this.pingTimer);
         this.pingTimer = setInterval(() => {
@@ -227,6 +250,7 @@ export class NovaRelayClient {
       envelopeIds,
       recipientSignPubB64: this.identity.signPublicKeyB64,
       timestamp: Date.now(),
+      nonce: generateRandomId('ack'),
     };
     const ack: RelayAckRequest = {
       ...unsigned,
@@ -247,7 +271,14 @@ export class NovaRelayClient {
     const res = await fetch('/api/time');
     if (!res.ok) throw new Error('Failed to fetch relay time anchor');
     const data = (await res.json()) as SignedTimeResponse;
-    this.handlers.onServerTime(data.serverTimestamp);
+    if (!verifySignedRelayTime(data)) {
+      throw new Error('Relay time response Ed25519 signature verification failed');
+    }
+    this.pinnedRelayPubB64 = data.relaySignPubB64;
+    this.handlers.onServerTime(data.serverTimestamp, {
+      relayServerPubB64: data.relaySignPubB64,
+      relayTimeSigB64: data.signatureB64,
+    });
     return data;
   }
 
@@ -288,10 +319,12 @@ export class NovaRelayClient {
   async pollPendingJoins(inviteIds: string[]): Promise<JoinHandshakePayload[]> {
     if (!this.identity || inviteIds.length === 0) return [];
     const timestamp = Date.now();
+    const nonce = generateRandomId('pj');
     const payload = {
       creatorSignPubB64: this.identity.signPublicKeyB64,
       inviteIds,
       timestamp,
+      nonce,
     };
     const res = await fetch('/api/invitations/pending-joins', {
       method: 'POST',
@@ -318,8 +351,37 @@ export class NovaRelayClient {
   }
 
   async pollJoinAck(inviteId: string, joinNonce: string): Promise<JoinAcceptAckPayload | null> {
+    if (!this.identity) return null;
+    const timestamp = Date.now();
+    const nonce = generateRandomId('ap');
+    const unsigned: {
+      action: 'ack_poll';
+      inviteId: string;
+      joinNonce: string;
+      joinerSignPubB64: string;
+      timestamp: number;
+      nonce: string;
+    } = {
+      action: 'ack_poll',
+      inviteId,
+      joinNonce,
+      joinerSignPubB64: this.identity.signPublicKeyB64,
+      timestamp,
+      nonce,
+    };
+    const reqBody: RelayAckPollRequest = {
+      joinerSignPubB64: this.identity.signPublicKeyB64,
+      timestamp,
+      nonce,
+      signatureB64: signObject(this.identity, unsigned),
+    };
     const res = await fetch(
-      `/api/invitations/${encodeURIComponent(inviteId)}/ack/${encodeURIComponent(joinNonce)}`
+      `/api/invitations/${encodeURIComponent(inviteId)}/ack/${encodeURIComponent(joinNonce)}/poll`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(reqBody),
+      }
     );
     if (!res.ok) return null;
     const data = (await res.json()) as { ackPayload: JoinAcceptAckPayload };
@@ -332,6 +394,7 @@ export class NovaRelayClient {
       fromSignPubB64: this.identity.signPublicKeyB64,
       toSignPubB64: peerSignPubB64,
       timestamp: Date.now(),
+      nonce: generateRandomId('prg'),
     };
     const reqBody: RelayPurgeRequest = {
       ...unsigned,
@@ -351,6 +414,7 @@ export class NovaRelayClient {
       targetSignPubB64,
       category,
       timestamp: Date.now(),
+      nonce: generateRandomId('rpt'),
     };
     await fetch('/api/report', {
       method: 'POST',

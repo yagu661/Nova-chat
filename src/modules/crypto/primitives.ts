@@ -52,7 +52,18 @@ export function generateX25519KeyPair(seed?: Uint8Array): KeyPairBytes {
 }
 
 export function computeX25519SharedSecret(mySecretKey: Uint8Array, peerPublicKey: Uint8Array): Uint8Array {
-  return x25519.getSharedSecret(mySecretKey, peerPublicKey);
+  if (mySecretKey.length !== 32 || peerPublicKey.length !== 32) {
+    throw new Error('Invalid X25519 key length (expected 32 bytes).');
+  }
+  const shared = x25519.getSharedSecret(mySecretKey, peerPublicKey);
+  let zeroCheck = 0;
+  for (let i = 0; i < shared.length; i++) {
+    zeroCheck |= shared[i];
+  }
+  if (zeroCheck === 0) {
+    throw new Error('Rejected invalid X25519 shared secret (all-zero point).');
+  }
+  return shared;
 }
 
 export function signEd25519(message: Uint8Array, secretKey: Uint8Array): Uint8Array {

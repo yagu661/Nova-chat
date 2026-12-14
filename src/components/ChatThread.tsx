@@ -33,6 +33,11 @@ import {
 import { ContactRelationship, ExpirationPreset, presetToMs } from '../modules/connection/invitation';
 import { GroupChat, isGroupAdmin } from '../modules/group/group';
 import { AttachmentKind, ChatMessage, EncryptedAttachmentPayload } from '../modules/messaging/messaging';
+import {
+  safeDownloadDataUrl,
+  sanitizeFileName,
+  sanitizeMediaDataUrl,
+} from '../modules/security/sanitize';
 import { NovaCopy } from '../modules/ui/copy';
 import { triggerHaptic } from '../modules/ui/feedback';
 import { Identicon } from './Identicon';
@@ -213,11 +218,16 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
     }
     const reader = new FileReader();
     reader.onload = () => {
-      const dataUrl = String(reader.result || '');
+      const rawUrl = String(reader.result || '');
       let kind: AttachmentKind = 'document';
-      if (file.type.startsWith('image/')) kind = 'image';
+      if (file.type.startsWith('image/') && file.type !== 'image/svg+xml') kind = 'image';
       else if (file.type.startsWith('video/')) kind = 'video';
       else if (file.type.startsWith('audio/')) kind = 'audio';
+
+      const safeUrl = sanitizeMediaDataUrl(rawUrl, kind);
+      if (!safeUrl) {
+        return;
+      }
 
       const ttl = resolveMessageTtlMs();
       triggerHaptic(hapticsEnabled, 'light');
@@ -225,10 +235,10 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
         {
           attachmentId: `att_${Date.now()}`,
           kind,
-          fileName: file.name,
+          fileName: sanitizeFileName(file.name),
           mimeType: file.type || 'application/octet-stream',
           byteSize: file.size,
-          dataUrl,
+          dataUrl: safeUrl,
           expiresAt: ttl !== null ? Date.now() + ttl : null,
         },
         '',
@@ -668,50 +678,61 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                         </p>
                       ) : (
                         <>
-                          {msg.attachment && (
-                            <div className="mb-1.5">
-                              {msg.attachment.kind === 'image' && (
-                                <img
-                                  src={msg.attachment.dataUrl}
-                                  alt={msg.attachment.fileName}
-                                  className="max-h-64 rounded-xl object-cover border border-white/10"
-                                />
-                              )}
-                              {msg.attachment.kind === 'video' && (
-                                <video
-                                  src={msg.attachment.dataUrl}
-                                  controls
-                                  className="max-h-64 rounded-xl border border-white/10"
-                                />
-                              )}
-                              {(msg.attachment.kind === 'voice' || msg.attachment.kind === 'audio') && (
-                                <div className={`p-2 rounded-xl border ${isSelf ? 'bg-black/20 border-white/15' : 'bg-slate-50 dark:bg-black/25 border-slate-200 dark:border-white/10'}`}>
-                                  <div className={`text-[11px] mb-1 flex items-center justify-between gap-2 ${isSelf ? 'text-white/85' : 'text-slate-700 dark:text-slate-300'}`}>
-                                    <span>{msg.attachment.kind === 'voice' ? 'Voice note' : msg.attachment.fileName}</span>
-                                    {msg.attachment.durationSec && (
-                                      <span className="font-mono tabular-nums">{msg.attachment.durationSec}s</span>
-                                    )}
-                                  </div>
-                                  <audio src={msg.attachment.dataUrl} controls className="h-8 max-w-[240px]" />
+                          {msg.attachment && (() => {
+                            const safeMediaUrl = sanitizeMediaDataUrl(msg.attachment.dataUrl, msg.attachment.kind);
+                            const safeName = sanitizeFileName(msg.attachment.fileName);
+                            if (!safeMediaUrl) {
+                              return (
+                                <div className="mb-1.5 px-3 py-2 rounded-xl border border-amber-500/30 bg-amber-500/10 text-[11px] text-amber-700 dark:text-amber-300">
+                                  Blocked potentially unsafe attachment ({safeName})
                                 </div>
-                              )}
-                              {msg.attachment.kind === 'document' && (
-                                <a
-                                  href={msg.attachment.dataUrl}
-                                  download={msg.attachment.fileName}
-                                  className={`flex items-center gap-2.5 p-2.5 rounded-xl border ${isSelf ? 'bg-black/20 border-white/15 hover:border-white/30' : 'bg-slate-50 dark:bg-black/25 border-slate-200 dark:border-white/10 hover:border-violet-400/50'}`}
-                                >
-                                  <FileText className={`w-5 h-5 shrink-0 ${isSelf ? 'text-sky-200' : 'text-sky-500 dark:text-sky-400'}`} />
-                                  <div className="min-w-0">
-                                    <div className="text-xs font-medium truncate">{msg.attachment.fileName}</div>
-                                    <div className={`text-[11px] tabular-nums ${isSelf ? 'text-white/75' : 'text-slate-500 dark:text-slate-400'}`}>
-                                      {(msg.attachment.byteSize / 1024).toFixed(1)} KB
+                              );
+                            }
+                            return (
+                              <div className="mb-1.5">
+                                {msg.attachment.kind === 'image' && (
+                                  <img
+                                    src={safeMediaUrl}
+                                    alt={safeName}
+                                    className="max-h-64 rounded-xl object-cover border border-white/10"
+                                  />
+                                )}
+                                {msg.attachment.kind === 'video' && (
+                                  <video
+                                    src={safeMediaUrl}
+                                    controls
+                                    className="max-h-64 rounded-xl border border-white/10"
+                                  />
+                                )}
+                                {(msg.attachment.kind === 'voice' || msg.attachment.kind === 'audio') && (
+                                  <div className={`p-2 rounded-xl border ${isSelf ? 'bg-black/20 border-white/15' : 'bg-slate-50 dark:bg-black/25 border-slate-200 dark:border-white/10'}`}>
+                                    <div className={`text-[11px] mb-1 flex items-center justify-between gap-2 ${isSelf ? 'text-white/85' : 'text-slate-700 dark:text-slate-300'}`}>
+                                      <span>{msg.attachment.kind === 'voice' ? 'Voice note' : safeName}</span>
+                                      {msg.attachment.durationSec && (
+                                        <span className="font-mono tabular-nums">{msg.attachment.durationSec}s</span>
+                                      )}
                                     </div>
+                                    <audio src={safeMediaUrl} controls className="h-8 max-w-[240px]" />
                                   </div>
-                                </a>
-                              )}
-                            </div>
-                          )}
+                                )}
+                                {msg.attachment.kind === 'document' && (
+                                  <button
+                                    type="button"
+                                    onClick={() => safeDownloadDataUrl(safeMediaUrl, safeName)}
+                                    className={`w-full text-left flex items-center gap-2.5 p-2.5 rounded-xl border ${isSelf ? 'bg-black/20 border-white/15 hover:border-white/30' : 'bg-slate-50 dark:bg-black/25 border-slate-200 dark:border-white/10 hover:border-violet-400/50'}`}
+                                  >
+                                    <FileText className={`w-5 h-5 shrink-0 ${isSelf ? 'text-sky-200' : 'text-sky-500 dark:text-sky-400'}`} />
+                                    <div className="min-w-0">
+                                      <div className="text-xs font-medium truncate">{safeName}</div>
+                                      <div className={`text-[11px] tabular-nums ${isSelf ? 'text-white/75' : 'text-slate-500 dark:text-slate-400'}`}>
+                                        {(msg.attachment.byteSize / 1024).toFixed(1)} KB
+                                      </div>
+                                    </div>
+                                  </button>
+                                )}
+                              </div>
+                            );
+                          })()}
 
                           {msg.text && (
                             <p className="text-sm leading-relaxed whitespace-pre-wrap break-words">{msg.text}</p>

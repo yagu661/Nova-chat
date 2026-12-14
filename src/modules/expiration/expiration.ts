@@ -22,18 +22,51 @@ export interface ClockAnchor {
   relayTimeSigB64?: string;
 }
 
-export function createClockAnchor(serverTimestamp: number): ClockAnchor {
+export function verifySignedRelayTime(payload: {
+  serverTimestamp: number;
+  relaySignPubB64: string;
+  signatureB64: string;
+}): boolean {
+  if (!Number.isFinite(payload.serverTimestamp) || payload.serverTimestamp <= 0) {
+    return false;
+  }
+  return verifyObjectSignature(
+    payload.relaySignPubB64,
+    { serverTimestamp: payload.serverTimestamp, relaySignPubB64: payload.relaySignPubB64 },
+    payload.signatureB64
+  );
+}
+
+export function createClockAnchor(
+  serverTimestamp: number,
+  relayMeta?: { relayServerPubB64: string; relayTimeSigB64: string }
+): ClockAnchor {
+  if (!Number.isFinite(serverTimestamp) || serverTimestamp <= 0) {
+    throw new Error('Invalid server timestamp.');
+  }
+  if (
+    relayMeta &&
+    !verifySignedRelayTime({
+      serverTimestamp,
+      relaySignPubB64: relayMeta.relayServerPubB64,
+      signatureB64: relayMeta.relayTimeSigB64,
+    })
+  ) {
+    throw new Error('Relay server timestamp signature verification failed.');
+  }
   const mono = typeof performance !== 'undefined' ? performance.now() : Date.now();
   return {
     serverTimestamp,
     clientMonotonicBase: mono,
-    maxObservedTimestamp: Math.max(serverTimestamp, Date.now()),
+    maxObservedTimestamp: serverTimestamp,
+    relayServerPubB64: relayMeta?.relayServerPubB64,
+    relayTimeSigB64: relayMeta?.relayTimeSigB64,
   };
 }
 
 /**
  * Computes tamper-resistant synchronized time using monotonic elapsed delta
- * and rejects backwards clock jumps.
+ * relative to verified relay server time and rejects backwards clock jumps.
  */
 export function getSynchronizedTime(anchor: ClockAnchor | null): number {
   const wallNow = Date.now();

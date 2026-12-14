@@ -24,6 +24,7 @@ import {
 } from '../crypto/encoding';
 import {
   computeHmacSha256,
+  computeIdentityFingerprint,
   computeSafetyNumber,
   computeX25519SharedSecret,
   deriveKeyHkdf,
@@ -271,10 +272,19 @@ export function prepareJoinHandshake(
     throw new Error('Cannot join your own identity invitation.');
   }
 
-  // 3. Verify Ed25519 signature over commitment
+  // 3. Verify Ed25519 signature over commitment & key integrity
   const { signatureB64, ...unsigned } = commitment;
   if (!verifyObjectSignature(commitment.creatorSignPubB64, unsigned, signatureB64)) {
     throw new Error('Invitation signature verification failed — possible tampering or impersonation.');
+  }
+  const creatorSignBytes = base64ToBytes(commitment.creatorSignPubB64);
+  const creatorDhBytes = base64ToBytes(commitment.creatorDhPubB64);
+  if (creatorSignBytes.length !== 32 || creatorDhBytes.length !== 32) {
+    throw new Error('Invalid creator public key lengths in invitation commitment.');
+  }
+  const expectedCreatorFp = computeIdentityFingerprint(creatorSignBytes, creatorDhBytes);
+  if (expectedCreatorFp !== commitment.creatorFingerprint) {
+    throw new Error('Invitation fingerprint mismatch — invalid identity binding.');
   }
 
   // 4. Generate joiner ephemeral X25519 keypair & compute dual DH
@@ -353,6 +363,21 @@ export function finalizeInvitationAsCreator(
   }
   if (localInvite.consumedJoinNonces.includes(joinPayload.joinNonce)) {
     throw new Error('Replay detected: join nonce already consumed.');
+  }
+
+  if (joinPayload.joinerSignPubB64 === creator.signPublicKeyB64) {
+    throw new Error('Rejected self-join attempt.');
+  }
+  if (!joinPayload.joinNonce || joinPayload.joinNonce.length > 128) {
+    throw new Error('Invalid join nonce.');
+  }
+  const joinerSignBytes = base64ToBytes(joinPayload.joinerSignPubB64);
+  const joinerDhBytes = base64ToBytes(joinPayload.joinerDhPubB64);
+  if (joinerSignBytes.length !== 32 || joinerDhBytes.length !== 32) {
+    throw new Error('Invalid joiner public key lengths.');
+  }
+  if (computeIdentityFingerprint(joinerSignBytes, joinerDhBytes) !== joinPayload.joinerFingerprint) {
+    throw new Error('Joiner fingerprint does not match public keys.');
   }
 
   // Verify joiner Ed25519 signature
@@ -477,6 +502,12 @@ export function completeInvitationAsJoiner(
   if (ackPayload.inviteId !== pendingJoinState.inviteId || ackPayload.joinNonce !== pendingJoinState.joinNonce) {
     throw new Error('Ack payload does not match pending join handshake.');
   }
+  if (
+    ackPayload.creatorSignPubB64 !== pendingJoinState.commitment.creatorSignPubB64 ||
+    ackPayload.creatorDhPubB64 !== pendingJoinState.commitment.creatorDhPubB64
+  ) {
+    throw new Error('Ack creator keys do not match signed invitation commitment.');
+  }
 
   const { signatureB64, ...unsignedAck } = ackPayload;
   if (!verifyObjectSignature(ackPayload.creatorSignPubB64, unsignedAck, signatureB64)) {
@@ -537,14 +568,23 @@ export function reestablishSessionFromRecoverySecret(
   peerEphemeralPubB64: string,
   selfEphemeralPair: { secretKey: Uint8Array; publicKey: Uint8Array }
 ): { ratchet: RatchetState; newRecoverySecretB64: string } {
-  const recoveryBytes = base64ToBytes(recoverySecretB64);
-  const dhEph = computeX25519SharedSecret(
-    selfEphemeralPair.secretKey,
-    base64ToBytes(peerEphemeralPubB64)
-  );
+  if (peerCard.signPublicKeyB64 === selfIdentity.signPublicKeyB64) {
+    throw new Error('Cannot recover a session with self identity.');
+  }
+  const peerSignBytes = base64ToBytes(peerCard.signPublicKeyB64);
+  const peerDhBytes = base64ToBytes(peerCard.dhPublicKeyB64);
+  if (peerSignBytes.length !== 32 || peerDhBytes.length !== 32) {
+    throw new Error('Invalid peer identity key length.');
+  }
+  const recoveryBytes = base64ToBytes(recoverySecretB64.trim());
+  if (recoveryBytes.length !== 32) {
+    throw new Error('Invalid recovery secret (expected 32-byte base64 secret).');
+  }
+  const peerEphBytes = base64ToBytes(peerEphemeralPubB64);
+  const dhEph = computeX25519SharedSecret(selfEphemeralPair.secretKey, peerEphBytes);
   const dhStatic = computeX25519SharedSecret(
     base64ToBytes(selfIdentity.dhSecretKeyB64),
-    base64ToBytes(peerCard.dhPublicKeyB64)
+    peerDhBytes
   );
   const ikm = concatBytes(dhEph, dhStatic);
   const rootKey = deriveKeyHkdf(ikm, recoveryBytes, 'NOVA-RECOVERY-SESSION-v1', 32);
@@ -553,9 +593,10 @@ export function reestablishSessionFromRecoverySecret(
   wipeBytes(dhEph);
   wipeBytes(dhStatic);
   wipeBytes(ikm);
+  wipeBytes(recoveryBytes);
 
   const ratchet = isInitiator
-    ? initRatchetInitiator(rootKey, base64ToBytes(peerEphemeralPubB64))
+    ? initRatchetInitiator(rootKey, peerEphBytes)
     : initRatchetResponder(rootKey, selfEphemeralPair.secretKey, selfEphemeralPair.publicKey);
   wipeBytes(rootKey);
 

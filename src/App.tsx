@@ -39,6 +39,7 @@ import {
   ExpirationExtensionApproval,
   ExpirationExtensionProposal,
   approveExtensionProposal,
+  canonicalPairKey,
   createClockAnchor,
   createExtensionProposal,
   detectClockRollback,
@@ -58,6 +59,7 @@ import {
   encryptGroupMessage,
   removeGroupMember,
   rotateGroupEpoch,
+  validateIncomingGroupSync,
 } from './modules/group/group';
 import { NovaIdentity, signObject, verifyObjectSignature } from './modules/identity/identity';
 import {
@@ -78,11 +80,18 @@ import {
 } from './modules/calling/webrtcCall';
 import { attachWebCaptureMitigations } from './modules/security/screenshotGuard';
 import {
+  sanitizeAvatarDataUrl,
+  sanitizeFileName,
+  sanitizeMediaDataUrl,
+  sanitizeSafeText,
+} from './modules/security/sanitize';
+import {
   NovaVaultState,
   createEmptyVaultState,
   hasStoredVault,
-  loadVaultFromBrowser,
-  saveVaultToBrowser,
+  loadVaultFromBrowserAsync,
+  sealPassphraseVaultSyncToBrowser,
+  sealVaultToBrowserAsync,
   wipeVaultFromBrowser,
 } from './modules/storage/vault';
 import { getNovaCopy } from './modules/ui/copy';
@@ -153,6 +162,7 @@ export default function App() {
   activeConvRef.current = activeConv;
   const clockAnchorRef = useRef(clockAnchor);
   clockAnchorRef.current = clockAnchor;
+  const recoveryAttemptsRef = useRef<{ count: number; resetAt: number }>({ count: 0, resetAt: 0 });
 
   const updateVault = useCallback((updater: (prev: NovaVaultState) => NovaVaultState) => {
     const next = updater(vaultRef.current);
@@ -189,15 +199,17 @@ export default function App() {
     }, 3800);
   }, []);
 
-  // Persist vault changes locally (debounced to keep scrypt encryption smooth, flushed on unload)
+  // Persist vault changes locally (async non-extractable WebCrypto wrap when unlocked; sync scrypt on flush)
   useEffect(() => {
     if (!vault.identity) return;
     const timer = setTimeout(() => {
-      saveVaultToBrowser(vaultRef.current, vaultPassphrase);
+      void sealVaultToBrowserAsync(vaultRef.current, vaultPassphrase).catch((err) => {
+        showToast(err instanceof Error ? err.message : 'Unable to seal local vault securely.');
+      });
     }, 350);
     const flush = () => {
-      if (vaultRef.current.identity) {
-        saveVaultToBrowser(vaultRef.current, vaultPassphrase);
+      if (vaultRef.current.identity && vaultPassphrase) {
+        sealPassphraseVaultSyncToBrowser(vaultRef.current, vaultPassphrase);
       }
     };
     window.addEventListener('beforeunload', flush);
@@ -205,7 +217,7 @@ export default function App() {
       clearTimeout(timer);
       window.removeEventListener('beforeunload', flush);
     };
-  }, [vault, vaultPassphrase]);
+  }, [vault, vaultPassphrase, showToast]);
 
   // Splash check for existing local vault
   useEffect(() => {
@@ -219,22 +231,23 @@ export default function App() {
         setOnboardingStep('unlock_vault');
         return;
       }
-      try {
-        const loaded = loadVaultFromBrowser();
-        if (loaded?.identity) {
-          vaultRef.current = loaded;
-          setVault(loaded);
-          setOnboardingStep('splash');
-          const unbacked = loaded.contacts.find(
-            (c) => !c.blocked && !c.revoked && c.recoveryKeyBackedUp === false
-          );
-          if (unbacked) setRecoveryBackupTarget(unbacked);
-        } else {
+      void loadVaultFromBrowserAsync()
+        .then((loaded) => {
+          if (loaded?.identity) {
+            vaultRef.current = loaded;
+            setVault(loaded);
+            setOnboardingStep('splash');
+            const unbacked = loaded.contacts.find(
+              (c) => !c.blocked && !c.revoked && c.recoveryKeyBackedUp === false
+            );
+            if (unbacked) setRecoveryBackupTarget(unbacked);
+          } else {
+            setOnboardingStep('welcome');
+          }
+        })
+        .catch(() => {
           setOnboardingStep('welcome');
-        }
-      } catch {
-        setOnboardingStep('welcome');
-      }
+        });
     }, 650);
     return () => clearTimeout(timer);
   }, []);
@@ -348,8 +361,32 @@ export default function App() {
 
       switch (evt.type) {
         case 'chat_message': {
+          const safeAttachment = evt.message.attachment
+            ? (() => {
+                const validUrl = sanitizeMediaDataUrl(evt.message.attachment.dataUrl, evt.message.attachment.kind);
+                if (!validUrl) return null;
+                return {
+                  ...evt.message.attachment,
+                  fileName: sanitizeFileName(evt.message.attachment.fileName),
+                  dataUrl: validUrl,
+                };
+              })()
+            : null;
+          const sanitizedText = sanitizeSafeText(evt.message.text, 8000);
           const msg: ChatMessage = {
             ...evt.message,
+            senderSignPubB64: senderPub,
+            senderName: sanitizeSafeText(senderName, 64) || 'Peer',
+            text: sanitizedText,
+            attachment: safeAttachment,
+            replyTo: evt.message.replyTo
+              ? {
+                  messageId: sanitizeSafeText(evt.message.replyTo.messageId, 128),
+                  senderName: sanitizeSafeText(evt.message.replyTo.senderName, 64),
+                  preview: sanitizeSafeText(evt.message.replyTo.preview, 240),
+                }
+              : null,
+            forwardedFrom: evt.message.forwardedFrom ? sanitizeSafeText(evt.message.forwardedFrom, 64) : undefined,
             conversationId: convId,
             conversationType: convType,
             status: 'delivered',
@@ -375,16 +412,20 @@ export default function App() {
 
         case 'profile_sync': {
           if (convType !== 'direct') return;
+          const safeDisplay = sanitizeSafeText(evt.displayName, 40).trim();
+          const safeBio = evt.bio !== undefined ? sanitizeSafeText(evt.bio, 120) : undefined;
+          const safeStatus = evt.statusText !== undefined ? sanitizeSafeText(evt.statusText, 120) : undefined;
+          const safeAvatar = evt.avatarDataUrl !== undefined ? sanitizeAvatarDataUrl(evt.avatarDataUrl) : undefined;
           updateVault((prev) => ({
             ...prev,
             contacts: prev.contacts.map((c) =>
               c.id === convId
                 ? {
                     ...c,
-                    displayName: evt.displayName || c.displayName,
-                    bio: evt.bio ?? c.bio,
-                    statusText: evt.statusText ?? c.statusText,
-                    avatarDataUrl: evt.avatarDataUrl !== undefined ? evt.avatarDataUrl : c.avatarDataUrl,
+                    displayName: safeDisplay || c.displayName,
+                    bio: safeBio !== undefined ? safeBio : c.bio,
+                    statusText: safeStatus !== undefined ? safeStatus : c.statusText,
+                    avatarDataUrl: safeAvatar !== undefined ? safeAvatar : c.avatarDataUrl,
                     peerOnline: !!evt.online,
                     lastPresenceAt: evt.online ? Date.now() : null,
                   }
@@ -395,6 +436,9 @@ export default function App() {
         }
 
         case 'message_reaction': {
+          const verifiedActor = senderPub;
+          const cleanEmoji = sanitizeSafeText(evt.emoji, 16);
+          if (!cleanEmoji) return;
           updateVault((prev) => {
             const list = prev.messages[convId] ?? [];
             return {
@@ -404,11 +448,11 @@ export default function App() {
                 [convId]: list.map((m) => {
                   if (m.id !== evt.targetMessageId) return m;
                   const nextReactions = { ...m.reactions };
-                  const arr = nextReactions[evt.emoji] ?? [];
-                  nextReactions[evt.emoji] =
+                  const arr = nextReactions[cleanEmoji] ?? [];
+                  nextReactions[cleanEmoji] =
                     evt.action === 'add'
-                      ? Array.from(new Set([...arr, evt.actorSignPubB64]))
-                      : arr.filter((p) => p !== evt.actorSignPubB64);
+                      ? Array.from(new Set([...arr, verifiedActor]))
+                      : arr.filter((p) => p !== verifiedActor);
                   return { ...m, reactions: nextReactions };
                 }),
               },
@@ -418,13 +462,14 @@ export default function App() {
         }
 
         case 'message_edit': {
+          const cleanEdit = sanitizeSafeText(evt.newText, 8000);
           updateVault((prev) => ({
             ...prev,
             messages: {
               ...prev.messages,
               [convId]: (prev.messages[convId] ?? []).map((m) =>
                 m.id === evt.targetMessageId && m.senderSignPubB64 === senderPub
-                  ? { ...m, text: evt.newText, editedAt: evt.editedAt }
+                  ? { ...m, text: cleanEdit, editedAt: evt.editedAt }
                   : m
               ),
             },
@@ -470,6 +515,7 @@ export default function App() {
         }
 
         case 'screenshot_alert': {
+          const safeMethod = sanitizeSafeText(evt.method, 64) || 'screen capture';
           appendMessage(convId, {
             id: generateRandomId('sys'),
             conversationId: convId,
@@ -477,20 +523,24 @@ export default function App() {
             senderSignPubB64: senderPub,
             senderName,
             kind: 'system',
-            text: `${senderName} triggered a screen-capture detection (${evt.method}).`,
+            text: `${senderName} triggered a screen-capture detection (${safeMethod}).`,
             reactions: {},
             createdAt: evt.detectedAt,
             expiresAt: null,
             status: 'delivered',
           });
           if (activeConvRef.current?.id === convId) {
-            setScreenshotBanner(`${senderName} may have captured the screen (${evt.method}).`);
+            setScreenshotBanner(`${senderName} may have captured the screen (${safeMethod}).`);
           }
           break;
         }
 
         case 'rel_extend_proposal': {
           const proposal = evt.proposal as ExpirationExtensionProposal;
+          if (!proposal || proposal.proposerSignPubB64 !== senderPub) return;
+          if (proposal.relationshipPairKey !== canonicalPairKey(curVault.identity.signPublicKeyB64, senderPub)) {
+            return;
+          }
           const { proposerSigB64, ...unsigned } = proposal;
           if (!verifyObjectSignature(senderPub, unsigned, proposerSigB64)) return;
           updateVault((prev) => ({
@@ -567,38 +617,28 @@ export default function App() {
 
         case 'group_sync': {
           const incomingGroup = evt.groupState as GroupChat;
-          if (evt.action === 'invite' || evt.action === 'epoch_rotate') {
-            updateVault((prev) => {
-              const exists = prev.groups.some((g) => g.groupId === incomingGroup.groupId);
-              if (!exists) {
-                return { ...prev, groups: [...prev.groups, incomingGroup] };
-              }
-              return {
-                ...prev,
-                groups: prev.groups.map((g) =>
-                  g.groupId === incomingGroup.groupId && incomingGroup.epoch >= g.epoch
-                    ? { ...incomingGroup, seenMessageIds: g.seenMessageIds }
-                    : g
-                ),
-              };
+          const selfPub = curVault.identity.signPublicKeyB64;
+          updateVault((prev) => {
+            const existing = prev.groups.find((g) => g.groupId === incomingGroup?.groupId);
+            const validation = validateIncomingGroupSync({
+              existing,
+              incoming: incomingGroup,
+              senderSignPubB64: senderPub,
+              selfSignPubB64: selfPub,
+              reason: evt.action,
             });
-          } else if (evt.action === 'extension_vote') {
-            updateVault((prev) => ({
+            if (!validation.accepted || !validation.sanitizedGroup) {
+              return prev;
+            }
+            const nextGroup = validation.sanitizedGroup;
+            if (!existing) {
+              return { ...prev, groups: [...prev.groups, nextGroup] };
+            }
+            return {
               ...prev,
-              groups: prev.groups.map((g) => {
-                if (g.groupId !== incomingGroup.groupId) return g;
-                const merged: GroupChat = {
-                  ...g,
-                  pendingExtension: incomingGroup.pendingExtension,
-                };
-                if (checkGroupExtensionThresholdMet(merged) && merged.pendingExtension) {
-                  merged.expiresAt = merged.pendingExtension.proposedExpiresAt;
-                  merged.pendingExtension = null;
-                }
-                return merged;
-              }),
-            }));
-          }
+              groups: prev.groups.map((g) => (g.groupId === nextGroup.groupId ? nextGroup : g)),
+            };
+          });
           break;
         }
       }
@@ -676,8 +716,13 @@ export default function App() {
           setTimeout(() => syncProfileToContacts(true), 250);
         }
       },
-      onServerTime: (serverTs) => {
-        setClockAnchor((prev) => prev ?? createClockAnchor(serverTs));
+      onServerTime: (serverTs, relayMeta) => {
+        try {
+          const anchor = createClockAnchor(serverTs, relayMeta);
+          setClockAnchor((prev) => prev ?? anchor);
+        } catch {
+          // Reject tampered server timestamps
+        }
       },
       onEnvelope: (env: RelayEnvelope) => {
         const curVault = vaultRef.current;
@@ -1100,9 +1145,9 @@ export default function App() {
           onToggleTheme={toggleThemePref}
           onToggleLanguageStyle={toggleLanguagePref}
           unlockError={unlockError}
-          onUnlockVault={(pass) => {
+          onUnlockVault={async (pass) => {
             try {
-              const loaded = loadVaultFromBrowser(pass);
+              const loaded = await loadVaultFromBrowserAsync(pass);
               if (loaded?.identity) {
                 setVaultPassphrase(pass);
                 vaultRef.current = loaded;
@@ -1127,6 +1172,10 @@ export default function App() {
             setOnboardingStep('welcome');
           }}
           onCompleteIdentity={(identity, pass) => {
+            if (pass && pass.length < 8) {
+              showToast('Vault passphrase must be at least 8 characters.');
+              return;
+            }
             const freshState: NovaVaultState = {
               ...createEmptyVaultState(),
               identity,
@@ -1138,7 +1187,7 @@ export default function App() {
             setVaultPassphrase(pass);
             vaultRef.current = freshState;
             setVault(freshState);
-            saveVaultToBrowser(freshState, pass);
+            void sealVaultToBrowserAsync(freshState, pass);
           }}
         />
       </MotionConfig>
@@ -1910,9 +1959,10 @@ export default function App() {
                     const proposalId = generateRandomId('gext');
                     const proposedExpiresAt = newTtlMs !== null ? synchronizedNow + newTtlMs : null;
                     const sig = signObject(vault.identity, {
-                      proposalId,
                       groupId,
+                      proposalId,
                       proposedExpiresAt,
+                      voterSignPubB64: vault.identity.signPublicKeyB64,
                     });
                     const updated: GroupChat = {
                       ...grp,
@@ -1946,9 +1996,10 @@ export default function App() {
                     const grp = vault.groups.find((g) => g.groupId === groupId);
                     if (!grp?.pendingExtension || !vault.identity) return;
                     const sig = signObject(vault.identity, {
-                      proposalId: grp.pendingExtension.proposalId,
                       groupId,
+                      proposalId: grp.pendingExtension.proposalId,
                       proposedExpiresAt: grp.pendingExtension.proposedExpiresAt,
+                      voterSignPubB64: vault.identity.signPublicKeyB64,
                     });
                     const updated: GroupChat = {
                       ...grp,
@@ -2038,17 +2089,17 @@ export default function App() {
                 });
               }}
               onOpenRecoverModal={() => setActiveModal('recover_relationship')}
-              onLockVault={(newPass) => {
+              onLockVault={async (newPass) => {
                 const effectivePass = newPass ?? vaultPassphrase;
-                if (!effectivePass) {
-                  showToast('Enter a passphrase first to lock your local vault.');
+                if (!effectivePass || effectivePass.length < 8) {
+                  showToast('Enter a passphrase of at least 8 characters to lock your local vault.');
                   return;
                 }
                 const nextState: NovaVaultState = {
                   ...vaultRef.current,
                   settings: { ...vaultRef.current.settings, vaultLockEnabled: true },
                 };
-                saveVaultToBrowser(nextState, effectivePass);
+                await sealVaultToBrowserAsync(nextState, effectivePass);
                 setVaultPassphrase(undefined);
                 const empty = createEmptyVaultState();
                 vaultRef.current = empty;
@@ -2196,34 +2247,46 @@ export default function App() {
             showToast(`Group "${group.name}" created (Epoch #1)`);
           }}
           onReestablishViaRecovery={async (params) => {
+            const nowMs = Date.now();
+            if (nowMs > recoveryAttemptsRef.current.resetAt) {
+              recoveryAttemptsRef.current = { count: 0, resetAt: nowMs + 60_000 };
+            }
+            if (recoveryAttemptsRef.current.count >= 5) {
+              throw new Error('Too many recovery attempts — wait 60 seconds before retrying.');
+            }
+            recoveryAttemptsRef.current.count += 1;
+
             const selfEph = generateX25519KeyPair();
             const { ratchet, newRecoverySecretB64 } = reestablishSessionFromRecoverySecret(
               vault.identity!,
               {
-                displayName: params.peerName,
+                displayName: sanitizeSafeText(params.peerName, 40) || 'Peer',
                 fingerprint: '',
-                signPublicKeyB64: params.peerSignPubB64,
-                dhPublicKeyB64: params.peerDhPubB64,
+                signPublicKeyB64: params.peerSignPubB64.trim(),
+                dhPublicKeyB64: params.peerDhPubB64.trim(),
               },
               params.recoverySecretB64,
               true,
-              params.peerDhPubB64,
+              params.peerDhPubB64.trim(),
               selfEph
             );
-            const peerSignBytes = base64ToBytes(params.peerSignPubB64);
-            const peerDhBytes = base64ToBytes(params.peerDhPubB64);
+            const peerSignBytes = base64ToBytes(params.peerSignPubB64.trim());
+            const peerDhBytes = base64ToBytes(params.peerDhPubB64.trim());
             const safetyNumber = computeSafetyNumber(
               base64ToBytes(vault.identity!.signPublicKeyB64),
               base64ToBytes(vault.identity!.dhPublicKeyB64),
               peerSignBytes,
               peerDhBytes
             );
+            const cleanPeerSign = params.peerSignPubB64.trim();
+            const cleanPeerDh = params.peerDhPubB64.trim();
+            const cleanPeerName = sanitizeSafeText(params.peerName, 40) || 'Peer';
             const recovered: ContactRelationship = {
-              id: params.peerSignPubB64,
-              displayName: params.peerName,
+              id: cleanPeerSign,
+              displayName: cleanPeerName,
               fingerprint: computeIdentityFingerprint(peerSignBytes, peerDhBytes),
-              signPublicKeyB64: params.peerSignPubB64,
-              dhPublicKeyB64: params.peerDhPubB64,
+              signPublicKeyB64: cleanPeerSign,
+              dhPublicKeyB64: cleanPeerDh,
               safetyNumber,
               verified: false,
               blocked: false,

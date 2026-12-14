@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import QRCode from 'qrcode';
 import { hashSha256 } from '../modules/crypto/primitives';
 import { utf8ToBytes } from '../modules/crypto/encoding';
+import { sanitizeAvatarDataUrl } from '../modules/security/sanitize';
 
 interface IdenticonProps {
   seed: string;
@@ -42,14 +43,16 @@ export const Identicon: React.FC<IdenticonProps> = ({
 
   const radiusClass = size >= 64 ? 'rounded-3xl' : size >= 44 ? 'rounded-2xl' : 'rounded-xl';
 
+  const safeAvatarUrl = sanitizeAvatarDataUrl(avatarDataUrl);
+
   return (
     <div style={{ width: size, height: size }} className="relative shrink-0 select-none">
       <div
         className={`w-full h-full ${radiusClass} overflow-hidden border border-slate-200 dark:border-white/10 flex items-center justify-center bg-slate-100 dark:bg-[#141422]`}
         aria-label={label}
       >
-        {avatarDataUrl ? (
-          <img src={avatarDataUrl} alt={label} className="w-full h-full object-cover" />
+        {safeAvatarUrl ? (
+          <img src={safeAvatarUrl} alt={label} className="w-full h-full object-cover" />
         ) : (
           <>
             <svg viewBox="0 0 25 25" className="absolute inset-0 w-full h-full opacity-40" aria-hidden="true">

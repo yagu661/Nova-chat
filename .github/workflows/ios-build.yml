@@ -57,12 +57,13 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ inputs.ref || github.ref }}
+          persist-credentials: false
 
       - name: Setup Node.js 22
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
           cache: 'npm'
@@ -78,8 +79,9 @@ jobs:
             npm install --no-save --legacy-peer-deps
           fi
 
-      - name: Run TypeScript checks and automated security tests
+      - name: Audit runtime dependencies & run TypeScript/security checks
         run: |
+          npm audit --omit=dev --audit-level=high
           npm run lint
           npm test
 
@@ -294,7 +296,7 @@ jobs:
         run: security delete-keychain "$KEYCHAIN_PATH" || true
 
       - name: Upload iOS build artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: nova-ios-${{ steps.meta.outputs.version }}
           path: artifacts/ios/
@@ -313,7 +315,7 @@ jobs:
 
       - name: Publish iOS IPA to GitHub Releases (latest pre-release on main/manual builds)
         if: github.event_name != 'workflow_call' && github.event_name != 'pull_request'
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:

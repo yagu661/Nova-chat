@@ -1,12 +1,15 @@
 /**
  * Forward-Secret Double Ratchet Session Engine
  *
- * Security design:
- * - Root key + asymmetric DH ratchet step on turn changes provides post-compromise security.
+ * Security design & scope:
+ * - Implements a Double Ratchet state machine over X25519 + HKDF-SHA256 + XChaCha20-Poly1305.
+ * - Root key + 2-step asymmetric DH ratchet step on receiving a new peer DH key provides
+ *   post-compromise security and immediate erasure of previous ephemeral DH private keys.
  * - Symmetric KDF chain advances on every sent/received message; old chain/message keys are
- *   discarded immediately after encryption/decryption (forward secrecy).
+ *   wiped immediately after encryption/decryption (forward secrecy).
  * - Out-of-order messages are handled via a bounded skipped-key cache (max 200 keys).
- * - Replay attacks are blocked via monotonic counters, consumed skipped keys, and seen message IDs.
+ * - Note: Headers are authenticated via AEAD AAD but not header-encrypted against the relay,
+ *   and this engine is not wire-compatible with libsignal (AES-CBC-HMAC-SHA256).
  */
 
 import {
@@ -221,6 +224,24 @@ export function ratchetDecrypt(
   contextTag = 'NOVA-1TO1-MSG-v1'
 ): { nextState: RatchetState; plaintext: Uint8Array } {
   const { header, box } = packet;
+  if (!header || typeof header.messageId !== 'string' || header.messageId.length === 0 || header.messageId.length > 128) {
+    throw new Error('Invalid ratchet header messageId.');
+  }
+  if (!Number.isSafeInteger(header.n) || header.n < 0 || !Number.isSafeInteger(header.pn) || header.pn < 0) {
+    throw new Error('Invalid ratchet counter values (must be non-negative safe integers).');
+  }
+  let parsedDhPub: Uint8Array;
+  try {
+    parsedDhPub = base64ToBytes(header.dhPubB64);
+  } catch {
+    throw new Error('Invalid ratchet DH public key encoding.');
+  }
+  if (parsedDhPub.length !== 32) {
+    throw new Error('Invalid ratchet DH public key length.');
+  }
+  if (header.dhPubB64 === state.dhSelfPubB64) {
+    throw new Error('Rejected reflected own ephemeral DH key in ratchet header.');
+  }
   if (state.seenMessageIds.includes(header.messageId)) {
     throw new Error(`Replay detected: duplicate messageId ${header.messageId}`);
   }
@@ -231,8 +252,12 @@ export function ratchetDecrypt(
   // 1. Check skipped-message key cache (out-of-order delivery)
   if (state.skippedKeys[skipId]) {
     const msgKey = base64ToBytes(state.skippedKeys[skipId]);
-    const plaintext = decryptAead(msgKey, box, aad);
-    wipeBytes(msgKey);
+    let plaintext: Uint8Array;
+    try {
+      plaintext = decryptAead(msgKey, box, aad);
+    } finally {
+      wipeBytes(msgKey);
+    }
     const nextSkipped = { ...state.skippedKeys };
     delete nextSkipped[skipId];
     const nextSeen = [...state.seenMessageIds, header.messageId].slice(-MAX_SEEN_IDS);
@@ -256,9 +281,11 @@ export function ratchetDecrypt(
   let nextRecvN = state.recvN;
   let nextPrevSendN = state.prevSendN;
   let nextSkipped = { ...state.skippedKeys };
+  let isDhTurnChange = false;
 
-  // 2. If peer rotated their ephemeral DH ratchet public key, step the DH ratchet
+  // 2. If peer rotated their ephemeral DH ratchet public key, compute receiving DH step
   if (header.dhPubB64 !== state.dhRemotePubB64) {
+    isDhTurnChange = true;
     if (nextDhRemotePubB64 && nextRecvChainKeyB64) {
       const skipped = skipMessageKeys(
         nextRecvChainKeyB64,
@@ -272,25 +299,24 @@ export function ratchetDecrypt(
       nextSkipped = skipped.nextSkipped;
     }
 
-    const peerDhPub = base64ToBytes(header.dhPubB64);
+    const peerDhPub = parsedDhPub;
     const selfDhPriv = base64ToBytes(nextDhSelfPrivB64);
     const rootKey = base64ToBytes(nextRootKeyB64);
 
-    // Receiving step
+    // Receiving DH ratchet step (Step 1 of Double Ratchet DHRatchet)
     const dhIn = computeX25519SharedSecret(selfDhPriv, peerDhPub);
     const recvStep = kdfRoot(rootKey, dhIn);
     wipeBytes(dhIn);
+    wipeBytes(selfDhPriv);
     wipeBytes(rootKey);
 
     nextRootKeyB64 = bytesToBase64(recvStep.newRoot);
     nextRecvChainKeyB64 = bytesToBase64(recvStep.newChain);
+    wipeBytes(recvStep.newRoot);
+    wipeBytes(recvStep.newChain);
+
     nextDhRemotePubB64 = header.dhPubB64;
     nextRecvN = 0;
-
-    // Reset sending chain so our next reply generates a fresh ephemeral DH key
-    nextPrevSendN = nextSendN;
-    nextSendN = 0;
-    nextSendChainKeyB64 = null;
   }
 
   // 3. Reject replayed counter in current chain
@@ -320,9 +346,35 @@ export function ratchetDecrypt(
   const { nextChain, msgKey } = kdfChain(curChain);
   wipeBytes(curChain);
 
-  const plaintext = decryptAead(msgKey, box, aad);
-  wipeBytes(msgKey);
+  let plaintext: Uint8Array;
+  try {
+    plaintext = decryptAead(msgKey, box, aad);
+  } finally {
+    wipeBytes(msgKey);
+  }
 
+  // 5. Only AFTER AEAD authentication succeeds, complete Step 2 of DHRatchet (rotate DHs & wipe old DHs)
+  if (isDhTurnChange) {
+    const freshDh = generateX25519KeyPair();
+    const curRoot = base64ToBytes(nextRootKeyB64);
+    const dhOut = computeX25519SharedSecret(freshDh.secretKey, parsedDhPub);
+    const sendStep = kdfRoot(curRoot, dhOut);
+    wipeBytes(dhOut);
+    wipeBytes(curRoot);
+
+    nextPrevSendN = nextSendN;
+    nextSendN = 0;
+    nextRootKeyB64 = bytesToBase64(sendStep.newRoot);
+    nextSendChainKeyB64 = bytesToBase64(sendStep.newChain);
+    nextDhSelfPrivB64 = bytesToBase64(freshDh.secretKey);
+    nextDhSelfPubB64 = bytesToBase64(freshDh.publicKey);
+    wipeBytes(sendStep.newRoot);
+    wipeBytes(sendStep.newChain);
+    wipeBytes(freshDh.secretKey);
+  }
+
+  const nextRecvChainOut = bytesToBase64(nextChain);
+  wipeBytes(nextChain);
   const nextSeen = [...state.seenMessageIds, header.messageId].slice(-MAX_SEEN_IDS);
 
   return {
@@ -332,7 +384,7 @@ export function ratchetDecrypt(
       dhSelfPubB64: nextDhSelfPubB64,
       dhRemotePubB64: nextDhRemotePubB64,
       sendChainKeyB64: nextSendChainKeyB64,
-      recvChainKeyB64: bytesToBase64(nextChain),
+      recvChainKeyB64: nextRecvChainOut,
       sendN: nextSendN,
       recvN: nextRecvN + 1,
       prevSendN: nextPrevSendN,

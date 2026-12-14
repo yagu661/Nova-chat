@@ -83,15 +83,33 @@ export function attachWebCaptureMitigations(options: {
     }
   };
 
+  const handleNativeIosCapture = (ev: Event) => {
+    const detail = (ev as CustomEvent<{ method?: string; captured?: boolean }>).detail;
+    const method = detail?.method || 'iOS screen capture';
+    if (detail?.captured === false) {
+      options.onCurtainChange(false);
+      return;
+    }
+    options.onCurtainChange(true);
+    options.onCaptureSuspected(method);
+    if (method.includes('screenshot')) {
+      setTimeout(() => {
+        if (document.hasFocus()) options.onCurtainChange(false);
+      }, 1500);
+    }
+  };
+
   document.addEventListener('visibilitychange', handleVisibility);
   window.addEventListener('blur', handleBlur);
   window.addEventListener('focus', handleFocus);
   window.addEventListener('keydown', handleKeyDown);
+  window.addEventListener('nova:ios-capture-detected', handleNativeIosCapture);
 
   return () => {
     document.removeEventListener('visibilitychange', handleVisibility);
     window.removeEventListener('blur', handleBlur);
     window.removeEventListener('focus', handleFocus);
     window.removeEventListener('keydown', handleKeyDown);
+    window.removeEventListener('nova:ios-capture-detected', handleNativeIosCapture);
   };
 }

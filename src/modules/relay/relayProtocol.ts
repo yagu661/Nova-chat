@@ -34,6 +34,7 @@ export interface RelayAckRequest {
   envelopeIds: string[];
   recipientSignPubB64: string;
   timestamp: number;
+  nonce?: string;
   signatureB64: string;
 }
 
@@ -41,6 +42,14 @@ export interface RelayPurgeRequest {
   fromSignPubB64: string;
   toSignPubB64: string;
   timestamp: number;
+  nonce?: string;
+  signatureB64: string;
+}
+
+export interface RelayAckPollRequest {
+  joinerSignPubB64: string;
+  timestamp: number;
+  nonce: string;
   signatureB64: string;
 }
 

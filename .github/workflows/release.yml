@@ -11,11 +11,12 @@ on:
         required: true
         type: string
 
-permissions:
-  contents: write
+permissions: {}
 
 jobs:
   verify:
+    permissions:
+      contents: read
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.meta.outputs.version }}
@@ -36,12 +37,13 @@ jobs:
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ steps.resolve_tag.outputs.tag }}
+          persist-credentials: false
 
       - name: Setup Node.js 22
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
           cache: 'npm'
@@ -50,11 +52,21 @@ jobs:
       - name: Install dependencies
         run: npm ci --legacy-peer-deps
 
-      - name: Validate TypeScript, security test suite, and web bundle
+      - name: Audit runtime dependencies, run security tests, build, and generate SBOM
         run: |
+          npm audit --omit=dev --audit-level=high
           npm run lint
           npm test
           npm run build
+          mkdir -p artifacts/sbom
+          npm sbom --sbom-format cyclonedx --omit=dev > artifacts/sbom/nova-chat-sbom.cdx.json
+
+      - name: Upload CycloneDX SBOM
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: nova-sbom-${{ steps.resolve_tag.outputs.tag }}
+          path: artifacts/sbom/
+          retention-days: 30
 
       - name: Extract semantic version
         id: meta
@@ -66,6 +78,8 @@ jobs:
 
   android:
     needs: verify
+    permissions:
+      contents: write
     uses: ./.github/workflows/android-build.yml
     with:
       version: ${{ needs.verify.outputs.version }}
@@ -75,6 +89,8 @@ jobs:
 
   ios:
     needs: verify
+    permissions:
+      contents: write
     uses: ./.github/workflows/ios-build.yml
     with:
       version: ${{ needs.verify.outputs.version }}
@@ -84,27 +100,36 @@ jobs:
 
   publish-release:
     needs: [verify, android, ios]
+    permissions:
+      contents: write
     if: ${{ !cancelled() && needs.verify.result == 'success' && needs.android.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository for changelog generation
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ needs.verify.outputs.tag }}
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Download Android artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: nova-android-${{ needs.verify.outputs.version }}
           path: release-assets/android
 
       - name: Download iOS artifacts
         if: needs.ios.result == 'success'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: nova-ios-${{ needs.verify.outputs.version }}
           path: release-assets/ios
+
+      - name: Download SBOM artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: nova-sbom-${{ needs.verify.outputs.tag }}
+          path: release-assets/sbom
 
       - name: Verify signed Android release APK exists before publishing
         run: |
@@ -164,11 +189,14 @@ jobs:
           elif [ "${{ needs.ios.result }}" = "success" ] && [ -n "${{ needs.ios.outputs.unsigned_ipa_name }}" ] && [ -s "release-assets/ios/${{ needs.ios.outputs.unsigned_ipa_name }}" ]; then
             cp "release-assets/ios/${{ needs.ios.outputs.unsigned_ipa_name }}" publish-files/
           fi
+          if [ -f release-assets/sbom/nova-chat-sbom.cdx.json ]; then
+            cp release-assets/sbom/nova-chat-sbom.cdx.json publish-files/
+          fi
           (cd publish-files && sha256sum * > SHA256SUMS.txt)
           ls -lh publish-files/
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:

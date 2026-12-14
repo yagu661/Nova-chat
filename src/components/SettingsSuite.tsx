@@ -24,6 +24,7 @@ import {
 import { ContactRelationship } from '../modules/connection/invitation';
 import { NovaIdentity, exportEncryptedIdentity } from '../modules/identity/identity';
 import { PLATFORM_CAPTURE_CAPABILITIES } from '../modules/security/screenshotGuard';
+import { sanitizeAvatarDataUrl } from '../modules/security/sanitize';
 import { NovaPrivacySettings } from '../modules/storage/vault';
 import { NovaCopy } from '../modules/ui/copy';
 import { triggerHaptic } from '../modules/ui/feedback';
@@ -145,9 +146,9 @@ export const SettingsSuite: React.FC<SettingsSuiteProps> = ({
         const sx = (img.width - minSide) / 2;
         const sy = (img.height - minSide) / 2;
         ctx.drawImage(img, sx, sy, minSide, minSide, 0, 0, size, size);
-        setProfileAvatar(canvas.toDataURL('image/webp', 0.86));
+        setProfileAvatar(sanitizeAvatarDataUrl(canvas.toDataURL('image/webp', 0.86)));
       };
-      img.src = String(reader.result || '');
+      img.src = sanitizeAvatarDataUrl(String(reader.result || '')) ?? '';
     };
     reader.readAsDataURL(file);
     e.target.value = '';
@@ -600,9 +601,10 @@ export const SettingsSuite: React.FC<SettingsSuiteProps> = ({
                 <div className="flex flex-col sm:flex-row gap-2.5">
                   <input
                     type="password"
+                    minLength={8}
                     value={vaultLockPass}
                     onChange={(e) => setVaultLockPass(e.target.value)}
-                    placeholder="Set or enter passphrase to lock vault"
+                    placeholder="Passphrase (min 8 chars) to lock vault"
                     className={`${inputClass} flex-1`}
                   />
                   <button

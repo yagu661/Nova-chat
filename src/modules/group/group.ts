@@ -1,16 +1,16 @@
 /**
- * NOVA Chat Group Encryption Module (Epoch-Ratcheted Group Keys)
+ * NOVA Chat Group Encryption Module (Epoch + Per-Sender Forward-Ratcheted Group Keys)
  *
- * Security design:
- * - Each group has a monotonic `epoch` and a 32-byte `epochSecret` known ONLY to current members.
- * - Per-message symmetric keys are derived via HKDF(epochSecret, senderSignPub || msgSeq) and
- *   encrypted with XChaCha20-Poly1305 + Ed25519 sender signature over the ciphertext & header
- *   so group members authenticate the exact sender and prevent forgery or replay.
- * - Any membership change (member added, removed, or exited) increments `epoch` and generates
- *   a brand-new `epochSecret` distributed over pairwise E2EE 1:1 channels ONLY to remaining
- *   members, ensuring removed members cannot decrypt future epoch traffic (forward & post-compromise isolation).
- * - Group expiration extension enforces the configured group authorization policy
- *   ('admin_only' | 'all_members' | 'majority').
+ * Security design & scope:
+ * - Each group has a monotonic `epoch` and per-member forward-ratcheted sender chains derived
+ *   from the epoch seed; old sender chain keys and message keys are overwritten/wiped after use
+ *   (intra-epoch forward secrecy per sender) while monotonic sender sequences block replay.
+ * - Per-message AEAD uses XChaCha20-Poly1305 + Ed25519 sender signature over ciphertext & header.
+ * - Membership changes increment `epoch` with a fresh 32-byte epoch seed distributed over pairwise
+ *   E2EE 1:1 channels ONLY to remaining members (excluding removed/exited peers).
+ * - Architectural limitation: This custom epoch + pairwise distribution design is NOT equivalent to
+ *   MLS (RFC 9420 TreeKEM). It lacks O(log N) TreeKEM post-compromise isolation and automated
+ *   Delivery Service commit linearization when multiple admins edit membership concurrently.
  */
 
 import {
@@ -68,6 +68,9 @@ export interface GroupChat {
   muted: boolean;
   defaultMessageTtlMs: number | null;
   sendSeq: number;
+  senderChainKeys?: Record<string, string>; // memberSignPubB64 -> forward-ratcheted 32-byte chain key
+  senderSeqs?: Record<string, number>; // memberSignPubB64 -> highest consumed seq in current epoch
+  skippedSenderKeys?: Record<string, string>; // `${senderSignPubB64}:${seq}` -> 32-byte msg key
   seenMessageIds: string[];
   revoked: boolean;
 }
@@ -142,11 +145,83 @@ export function createGroupChat(
     muted: false,
     defaultMessageTtlMs: null,
     sendSeq: 0,
+    ...initEpochSenderChains(epochSecret, options.name ? undefined : undefined),
     seenMessageIds: [],
     revoked: false,
   };
+  const groupId = group.groupId;
+  const chains = deriveEpochSenderChains(epochSecret, groupId, 1, group.members);
+  group.senderChainKeys = chains.senderChainKeys;
+  group.senderSeqs = chains.senderSeqs;
+  group.skippedSenderKeys = {};
   wipeBytes(epochSecret);
   return group;
+}
+
+const MAX_GROUP_SKIP = 100;
+
+function initEpochSenderChains(_epochSecret: Uint8Array, _unused?: unknown): {
+  senderChainKeys: Record<string, string>;
+  senderSeqs: Record<string, number>;
+  skippedSenderKeys: Record<string, string>;
+} {
+  return { senderChainKeys: {}, senderSeqs: {}, skippedSenderKeys: {} };
+}
+
+function deriveInitialSenderChain(
+  epochSecret: Uint8Array,
+  groupId: string,
+  epoch: number,
+  memberSignPubB64: string
+): Uint8Array {
+  return deriveKeyHkdf(
+    epochSecret,
+    undefined,
+    `NOVA-GRP-SENDER-INIT-v2|${groupId}|${epoch}|${memberSignPubB64}`,
+    32
+  );
+}
+
+function deriveEpochSenderChains(
+  epochSecret: Uint8Array,
+  groupId: string,
+  epoch: number,
+  members: GroupMember[]
+): {
+  senderChainKeys: Record<string, string>;
+  senderSeqs: Record<string, number>;
+  skippedSenderKeys: Record<string, string>;
+} {
+  const senderChainKeys: Record<string, string> = {};
+  const senderSeqs: Record<string, number> = {};
+  for (const m of members) {
+    const chain = deriveInitialSenderChain(epochSecret, groupId, epoch, m.signPublicKeyB64);
+    senderChainKeys[m.signPublicKeyB64] = bytesToBase64(chain);
+    senderSeqs[m.signPublicKeyB64] = 0;
+    wipeBytes(chain);
+  }
+  return { senderChainKeys, senderSeqs, skippedSenderKeys: {} };
+}
+
+function stepGroupSenderChain(
+  chainKey: Uint8Array,
+  groupId: string,
+  epoch: number,
+  senderSignPubB64: string
+): { nextChain: Uint8Array; msgKey: Uint8Array } {
+  const nextChain = deriveKeyHkdf(
+    chainKey,
+    undefined,
+    `NOVA-GRP-CHAIN-STEP-v2|${groupId}|${epoch}|${senderSignPubB64}`,
+    32
+  );
+  const msgKey = deriveKeyHkdf(
+    chainKey,
+    undefined,
+    `NOVA-GRP-MSG-KEY-v2|${groupId}|${epoch}|${senderSignPubB64}`,
+    32
+  );
+  return { nextChain, msgKey };
 }
 
 export function isGroupAdmin(group: GroupChat, memberSignPubB64: string): boolean {
@@ -155,20 +230,24 @@ export function isGroupAdmin(group: GroupChat, memberSignPubB64: string): boolea
 }
 
 /**
- * Rotates the group epoch key on membership changes (add, remove, or exit).
- * Old epoch secrets are replaced so removed members cannot decrypt any future messages.
+ * Rotates the group epoch key and re-initializes per-sender forward-ratcheted chains
+ * ONLY for remaining members so removed members cannot decrypt any future epoch traffic.
  */
 export function rotateGroupEpoch(
   group: GroupChat,
   updatedMembers: GroupMember[]
 ): GroupChat {
   const freshEpochSecret = randomBytes(32);
+  const nextEpoch = group.epoch + 1;
+  const chains = deriveEpochSenderChains(freshEpochSecret, group.groupId, nextEpoch, updatedMembers);
   const next: GroupChat = {
     ...group,
-    epoch: group.epoch + 1,
+    epoch: nextEpoch,
     epochSecretB64: bytesToBase64(freshEpochSecret),
     members: updatedMembers,
     sendSeq: 0,
+    ...chains,
+    seenMessageIds: [],
   };
   wipeBytes(freshEpochSecret);
   return next;
@@ -238,16 +317,22 @@ export function updateMemberPermissions(
   };
 }
 
-function deriveGroupMessageKey(
-  epochSecret: Uint8Array,
-  groupId: string,
-  epoch: number,
-  senderSignPubB64: string,
-  seq: number,
-  messageId: string
-): Uint8Array {
-  const info = `NOVA-GRP-MSG-v1|${groupId}|${epoch}|${senderSignPubB64}|${seq}|${messageId}`;
-  return deriveKeyHkdf(epochSecret, undefined, info, 32);
+function getSeedChainForSender(group: GroupChat, senderSignPubB64: string): Uint8Array {
+  const existingB64 = group.senderChainKeys?.[senderSignPubB64];
+  if (existingB64) {
+    const existing = base64ToBytes(existingB64);
+    if (existing.length !== 32) {
+      throw new Error('Corrupted sender chain key length.');
+    }
+    return existing;
+  }
+  const epochSecret = base64ToBytes(group.epochSecretB64);
+  if (epochSecret.length !== 32) {
+    throw new Error('Corrupted group epoch key length.');
+  }
+  const derived = deriveInitialSenderChain(epochSecret, group.groupId, group.epoch, senderSignPubB64);
+  wipeBytes(epochSecret);
+  return derived;
 }
 
 export function encryptGroupMessage(
@@ -265,16 +350,14 @@ export function encryptGroupMessage(
   }
 
   const seq = group.sendSeq + 1;
-  const epochSecret = base64ToBytes(group.epochSecretB64);
-  const msgKey = deriveGroupMessageKey(
-    epochSecret,
+  const curChain = getSeedChainForSender(group, sender.signPublicKeyB64);
+  const { nextChain, msgKey } = stepGroupSenderChain(
+    curChain,
     group.groupId,
     group.epoch,
-    sender.signPublicKeyB64,
-    seq,
-    messageId
+    sender.signPublicKeyB64
   );
-  wipeBytes(epochSecret);
+  wipeBytes(curChain);
 
   const aad = utf8ToBytes(
     canonicalJson({
@@ -286,9 +369,13 @@ export function encryptGroupMessage(
     })
   );
   const plaintext = utf8ToBytes(JSON.stringify(plaintextPayload));
-  const box = encryptAead(msgKey, plaintext, aad);
-  wipeBytes(msgKey);
-  wipeBytes(plaintext);
+  let box: AeadBox;
+  try {
+    box = encryptAead(msgKey, plaintext, aad);
+  } finally {
+    wipeBytes(msgKey);
+    wipeBytes(plaintext);
+  }
 
   const unsignedPacket = {
     groupId: group.groupId,
@@ -304,10 +391,21 @@ export function encryptGroupMessage(
     signatureB64: signObject(sender, unsignedPacket),
   };
 
+  const nextChainB64 = bytesToBase64(nextChain);
+  wipeBytes(nextChain);
+
   return {
     nextGroup: {
       ...group,
       sendSeq: seq,
+      senderChainKeys: {
+        ...(group.senderChainKeys ?? {}),
+        [sender.signPublicKeyB64]: nextChainB64,
+      },
+      senderSeqs: {
+        ...(group.senderSeqs ?? {}),
+        [sender.signPublicKeyB64]: seq,
+      },
     },
     packet,
   };
@@ -323,8 +421,14 @@ export function decryptGroupMessage<T = unknown>(
   if (packet.groupId !== group.groupId) {
     throw new Error('Group ID mismatch.');
   }
-  if (packet.epoch !== group.epoch) {
+  if (!Number.isSafeInteger(packet.epoch) || packet.epoch < 1 || packet.epoch !== group.epoch) {
     throw new Error(`Epoch mismatch: expected ${group.epoch}, received ${packet.epoch}.`);
+  }
+  if (!Number.isSafeInteger(packet.seq) || packet.seq < 1) {
+    throw new Error('Invalid group message sequence number.');
+  }
+  if (typeof packet.messageId !== 'string' || !packet.messageId || packet.messageId.length > 128) {
+    throw new Error('Invalid group message ID.');
   }
   if (group.seenMessageIds.includes(packet.messageId)) {
     throw new Error(`Replay detected in group: duplicate messageId ${packet.messageId}`);
@@ -339,17 +443,6 @@ export function decryptGroupMessage<T = unknown>(
     throw new Error('Group message Ed25519 signature verification failed.');
   }
 
-  const epochSecret = base64ToBytes(group.epochSecretB64);
-  const msgKey = deriveGroupMessageKey(
-    epochSecret,
-    group.groupId,
-    packet.epoch,
-    packet.senderSignPubB64,
-    packet.seq,
-    packet.messageId
-  );
-  wipeBytes(epochSecret);
-
   const aad = utf8ToBytes(
     canonicalJson({
       groupId: packet.groupId,
@@ -360,35 +453,346 @@ export function decryptGroupMessage<T = unknown>(
     })
   );
 
-  const plaintext = decryptAead(msgKey, packet.box, aad);
-  wipeBytes(msgKey);
+  const skipKey = `${packet.senderSignPubB64}:${packet.seq}`;
+  const skippedMap = { ...(group.skippedSenderKeys ?? {}) };
+  if (skippedMap[skipKey]) {
+    const msgKey = base64ToBytes(skippedMap[skipKey]);
+    let plaintext: Uint8Array;
+    try {
+      plaintext = decryptAead(msgKey, packet.box, aad);
+    } finally {
+      wipeBytes(msgKey);
+    }
+    const payload = JSON.parse(bytesToUtf8(plaintext)) as T;
+    wipeBytes(plaintext);
+    delete skippedMap[skipKey];
+    return {
+      nextGroup: {
+        ...group,
+        skippedSenderKeys: skippedMap,
+        seenMessageIds: [...group.seenMessageIds, packet.messageId].slice(-1000),
+      },
+      payload,
+    };
+  }
+
+  const currentSenderSeq = group.senderSeqs?.[packet.senderSignPubB64] ?? 0;
+  if (packet.seq <= currentSenderSeq) {
+    throw new Error(
+      `Replay detected in group: sender seq ${packet.seq} already consumed (current=${currentSenderSeq}).`
+    );
+  }
+  if (packet.seq - currentSenderSeq > MAX_GROUP_SKIP) {
+    throw new Error('Too many skipped group messages from sender.');
+  }
+
+  let curChain = getSeedChainForSender(group, packet.senderSignPubB64);
+  let curSeq = currentSenderSeq;
+  let targetMsgKey: Uint8Array | null = null;
+
+  while (curSeq < packet.seq) {
+    const stepped = stepGroupSenderChain(
+      curChain,
+      group.groupId,
+      packet.epoch,
+      packet.senderSignPubB64
+    );
+    wipeBytes(curChain);
+    curChain = stepped.nextChain;
+    curSeq += 1;
+    if (curSeq < packet.seq) {
+      skippedMap[`${packet.senderSignPubB64}:${curSeq}`] = bytesToBase64(stepped.msgKey);
+      wipeBytes(stepped.msgKey);
+    } else {
+      targetMsgKey = stepped.msgKey;
+    }
+  }
+
+  const skippedKeysList = Object.keys(skippedMap);
+  if (skippedKeysList.length > MAX_GROUP_SKIP * 4) {
+    const excess = skippedKeysList.length - MAX_GROUP_SKIP * 4;
+    for (let i = 0; i < excess; i++) {
+      delete skippedMap[skippedKeysList[i]];
+    }
+  }
+
+  if (!targetMsgKey) {
+    wipeBytes(curChain);
+    throw new Error('Failed to derive group message key.');
+  }
+
+  let plaintext: Uint8Array;
+  try {
+    plaintext = decryptAead(targetMsgKey, packet.box, aad);
+  } catch (err) {
+    wipeBytes(curChain);
+    throw err;
+  } finally {
+    wipeBytes(targetMsgKey);
+  }
 
   const payload = JSON.parse(bytesToUtf8(plaintext)) as T;
   wipeBytes(plaintext);
 
+  const nextChainB64 = bytesToBase64(curChain);
+  wipeBytes(curChain);
+
   return {
     nextGroup: {
       ...group,
+      senderChainKeys: {
+        ...(group.senderChainKeys ?? {}),
+        [packet.senderSignPubB64]: nextChainB64,
+      },
+      senderSeqs: {
+        ...(group.senderSeqs ?? {}),
+        [packet.senderSignPubB64]: packet.seq,
+      },
+      skippedSenderKeys: skippedMap,
       seenMessageIds: [...group.seenMessageIds, packet.messageId].slice(-1000),
     },
     payload,
   };
 }
 
+export function verifyGroupExtensionApprovals(group: GroupChat): string[] {
+  const pending = group.pendingExtension;
+  if (!pending) return [];
+
+  const memberSet = new Set(group.members.map((m) => m.signPublicKeyB64));
+  const verified: string[] = [];
+
+  for (const [pub, sigB64] of Object.entries(pending.approvals)) {
+    if (!memberSet.has(pub) || typeof sigB64 !== 'string' || !sigB64) continue;
+    const unsignedVote = {
+      groupId: group.groupId,
+      proposalId: pending.proposalId,
+      proposedExpiresAt: pending.proposedExpiresAt,
+      voterSignPubB64: pub,
+    };
+    if (verifyObjectSignature(pub, unsignedVote, sigB64)) {
+      verified.push(pub);
+    }
+  }
+  return verified;
+}
+
 export function checkGroupExtensionThresholdMet(group: GroupChat): boolean {
   const pending = group.pendingExtension;
   if (!pending) return false;
 
-  const validApprovers = Object.keys(pending.approvals).filter((pub) =>
-    group.members.some((m) => m.signPublicKeyB64 === pub)
-  );
+  const validApprovers = verifyGroupExtensionApprovals(group);
 
   switch (group.extensionPolicy) {
     case 'admin_only':
       return validApprovers.some((pub) => isGroupAdmin(group, pub));
     case 'unanimous':
-      return group.members.every((m) => validApprovers.includes(m.signPublicKeyB64));
+      return group.members.length > 0 && group.members.every((m) => validApprovers.includes(m.signPublicKeyB64));
     case 'majority':
       return validApprovers.length >= Math.floor(group.members.length / 2) + 1;
   }
+}
+
+export function validateIncomingGroupSync(params: {
+  existing: GroupChat | undefined;
+  incoming: GroupChat;
+  senderSignPubB64: string;
+  selfSignPubB64: string;
+  reason: string;
+}): { accepted: boolean; sanitizedGroup?: GroupChat; reason?: string } {
+  const { existing, incoming, senderSignPubB64, selfSignPubB64, reason } = params;
+  if (!incoming || typeof incoming.groupId !== 'string' || !incoming.groupId) {
+    return { accepted: false, reason: 'Invalid group payload' };
+  }
+  if (!Number.isSafeInteger(incoming.epoch) || incoming.epoch < 1) {
+    return { accepted: false, reason: 'Invalid group epoch' };
+  }
+  if (!Array.isArray(incoming.members) || incoming.members.length === 0 || incoming.members.length > 100) {
+    return { accepted: false, reason: 'Invalid group membership list' };
+  }
+  const memberKeySet = new Set<string>();
+  for (const member of incoming.members) {
+    if (!member || typeof member.signPublicKeyB64 !== 'string' || typeof member.dhPublicKeyB64 !== 'string') {
+      return { accepted: false, reason: 'Malformed group member entry' };
+    }
+    if (memberKeySet.has(member.signPublicKeyB64)) {
+      return { accepted: false, reason: 'Duplicate member public key in group list' };
+    }
+    try {
+      if (base64ToBytes(member.signPublicKeyB64).length !== 32 || base64ToBytes(member.dhPublicKeyB64).length !== 32) {
+        return { accepted: false, reason: 'Invalid member public key length' };
+      }
+    } catch {
+      return { accepted: false, reason: 'Malformed member public key encoding' };
+    }
+    memberKeySet.add(member.signPublicKeyB64);
+  }
+
+  // Validate epochSecret length unless revoked
+  let parsedEpochSecret: Uint8Array | null = null;
+  if (!incoming.revoked) {
+    try {
+      parsedEpochSecret = base64ToBytes(incoming.epochSecretB64);
+      if (parsedEpochSecret.length !== 32) {
+        return { accepted: false, reason: 'Invalid epoch key length' };
+      }
+    } catch {
+      return { accepted: false, reason: 'Malformed epoch key' };
+    }
+  }
+
+  if (!existing) {
+    if (reason !== 'invite') {
+      if (parsedEpochSecret) wipeBytes(parsedEpochSecret);
+      return { accepted: false, reason: 'Rejecting unsolicited non-invite group creation' };
+    }
+    if (!incoming.members.some((m) => m.signPublicKeyB64 === senderSignPubB64)) {
+      if (parsedEpochSecret) wipeBytes(parsedEpochSecret);
+      return { accepted: false, reason: 'Sender is not in incoming group members' };
+    }
+    if (!incoming.members.some((m) => m.signPublicKeyB64 === selfSignPubB64)) {
+      if (parsedEpochSecret) wipeBytes(parsedEpochSecret);
+      return { accepted: false, reason: 'Self not included in group invitation' };
+    }
+    const senderMember = incoming.members.find((m) => m.signPublicKeyB64 === senderSignPubB64);
+    if (!senderMember || (senderMember.role !== 'admin' && !senderMember.permissions?.canInvite)) {
+      if (parsedEpochSecret) wipeBytes(parsedEpochSecret);
+      return { accepted: false, reason: 'Sender lacks invite privilege' };
+    }
+    const chains = parsedEpochSecret
+      ? deriveEpochSenderChains(parsedEpochSecret, incoming.groupId, incoming.epoch, incoming.members)
+      : initEpochSenderChains(new Uint8Array(32));
+    if (parsedEpochSecret) wipeBytes(parsedEpochSecret);
+    return {
+      accepted: true,
+      sanitizedGroup: {
+        ...incoming,
+        sendSeq: 0,
+        ...chains,
+        seenMessageIds: [],
+        pendingExtension: null,
+      },
+    };
+  }
+
+  if (existing.revoked) {
+    if (parsedEpochSecret) wipeBytes(parsedEpochSecret);
+    return { accepted: false, reason: 'Local group is revoked' };
+  }
+
+  if (reason === 'epoch_rotate') {
+    // Membership or key rotation strictly requires higher epoch & authorized actor in CURRENT group state
+    if (incoming.epoch <= existing.epoch) {
+      if (parsedEpochSecret) wipeBytes(parsedEpochSecret);
+      return { accepted: false, reason: 'Stale or replay epoch_rotate rejected' };
+    }
+    const senderInExisting = existing.members.find((m) => m.signPublicKeyB64 === senderSignPubB64);
+    if (!senderInExisting) {
+      if (parsedEpochSecret) wipeBytes(parsedEpochSecret);
+      return { accepted: false, reason: 'Sender not a member of current epoch' };
+    }
+    const existingSet = new Set(existing.members.map((m) => m.signPublicKeyB64));
+    const incomingSet = new Set(incoming.members.map((m) => m.signPublicKeyB64));
+    const removedAny = existing.members.some((m) => !incomingSet.has(m.signPublicKeyB64));
+    const addedAny = incoming.members.some((m) => !existingSet.has(m.signPublicKeyB64));
+
+    if (removedAny) {
+      // Only a self-exit (only sender left) or an existing admin can remove members
+      const removedOthers = existing.members.some(
+        (m) => m.signPublicKeyB64 !== senderSignPubB64 && !incomingSet.has(m.signPublicKeyB64)
+      );
+      if (removedOthers && senderInExisting.role !== 'admin') {
+        if (parsedEpochSecret) wipeBytes(parsedEpochSecret);
+        return { accepted: false, reason: 'Non-admin attempted member removal' };
+      }
+    }
+    if (addedAny && senderInExisting.role !== 'admin' && !senderInExisting.permissions?.canInvite) {
+      if (parsedEpochSecret) wipeBytes(parsedEpochSecret);
+      return { accepted: false, reason: 'Unauthorized member addition' };
+    }
+    // Check role escalations only allowed by admin
+    for (const nextMember of incoming.members) {
+      const prevMember = existing.members.find((m) => m.signPublicKeyB64 === nextMember.signPublicKeyB64);
+      if (
+        prevMember &&
+        (prevMember.role !== nextMember.role ||
+          JSON.stringify(prevMember.permissions) !== JSON.stringify(nextMember.permissions)) &&
+        senderInExisting.role !== 'admin'
+      ) {
+        if (parsedEpochSecret) wipeBytes(parsedEpochSecret);
+        return { accepted: false, reason: 'Non-admin attempted permission escalation' };
+      }
+    }
+
+    const stillMember = incoming.members.some((m) => m.signPublicKeyB64 === selfSignPubB64);
+    const chains =
+      stillMember && parsedEpochSecret
+        ? deriveEpochSenderChains(parsedEpochSecret, existing.groupId, incoming.epoch, incoming.members)
+        : initEpochSenderChains(new Uint8Array(32));
+    if (parsedEpochSecret) wipeBytes(parsedEpochSecret);
+    return {
+      accepted: true,
+      sanitizedGroup: {
+        ...existing,
+        epoch: incoming.epoch,
+        epochSecretB64: stillMember ? incoming.epochSecretB64 : '',
+        members: incoming.members,
+        revoked: stillMember ? existing.revoked : true,
+        sendSeq: 0,
+        ...chains,
+        seenMessageIds: [],
+      },
+    };
+  }
+
+  if (parsedEpochSecret) wipeBytes(parsedEpochSecret);
+  if (!incoming.members.some((m) => m.signPublicKeyB64 === senderSignPubB64)) {
+    return { accepted: false, reason: 'Sender is not in group members' };
+  }
+
+  if (reason === 'extension_vote') {
+    const senderInExisting = existing.members.find((m) => m.signPublicKeyB64 === senderSignPubB64);
+    if (!senderInExisting) {
+      return { accepted: false, reason: 'Non-member cannot vote on group extension' };
+    }
+    // Verify extension approvals cryptographically against existing members
+    const candidate: GroupChat = {
+      ...existing,
+      pendingExtension: incoming.pendingExtension ?? null,
+    };
+    const validVotes = verifyGroupExtensionApprovals(candidate);
+    if (candidate.pendingExtension) {
+      if (
+        candidate.pendingExtension.proposerSignPubB64 !== existing.pendingExtension?.proposerSignPubB64 &&
+        !senderInExisting.permissions?.canProposeExpiration &&
+        senderInExisting.role !== 'admin'
+      ) {
+        return { accepted: false, reason: 'Sender lacks permission to propose group expiration extension' };
+      }
+      const filteredApprovals: Record<string, string> = {};
+      for (const pub of validVotes) {
+        filteredApprovals[pub] = candidate.pendingExtension.approvals[pub];
+      }
+      candidate.pendingExtension = {
+        ...candidate.pendingExtension,
+        approvals: filteredApprovals,
+      };
+    }
+    if (checkGroupExtensionThresholdMet(candidate)) {
+      return {
+        accepted: true,
+        sanitizedGroup: {
+          ...candidate,
+          expiresAt: candidate.pendingExtension?.proposedExpiresAt ?? candidate.expiresAt,
+          pendingExtension: null,
+        },
+      };
+    }
+    return {
+      accepted: true,
+      sanitizedGroup: candidate,
+    };
+  }
+
+  return { accepted: false, reason: `Unsupported group sync reason: ${reason}` };
 }
